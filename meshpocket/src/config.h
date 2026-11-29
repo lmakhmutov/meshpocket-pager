@@ -1,4 +1,4 @@
-// Pager settings: name, channel, network key. Stored in internal flash as
+// Pager settings: name, frequency, mode, TX power, network key. Stored in internal flash as
 // the same text the user edits in CONFIG.TXT.
 #pragma once
 
@@ -9,8 +9,9 @@
 
 struct Config {
     char name[pager::kMaxName + 1] = "";
-    int channel = pager::kDefaultChannel;
+    uint32_t freqKHz = pager::kDefaultFreqKHz;
     int mode = pager::kDefaultMode;
+    int power = pager::kDefaultTxPowerDbm;
     bool keySet = false;  // false: pager::kDefaultKey is in use
     uint8_t key[pager::kKeyLen] = {};
 };

@@ -58,7 +58,7 @@ async function refresh(){
   const s=await get("/api/status");
   const e=s.sensor||{};
   const envText=e.temp_c!=null?`, ${e.temp_c} °C, ${e.humidity} %, ${e.pressure_hpa} гПа`:e.type=="BMP280"?", найден BMP280 (не поддерживается: нет влажности)":"";
-  $("st").textContent=s.error?s.error+" (токен задаётся в настройках)":`База ${s.id}, ${s.ip}, канал ${s.channel}, режим ${s.mode_name}, WiFi ${s.wifi_rssi} dBm, в очереди ${s.queued}`+(s.time?`, ${s.time}`:"")+envText;
+  $("st").textContent=s.error?s.error+" (токен задаётся в настройках)":`База ${s.id}, ${s.ip}, ${s.freq_mhz.toFixed(3)} МГц, режим ${s.mode_name}, ${s.power_dbm} дБм, WiFi ${s.wifi_rssi} dBm, в очереди ${s.queued}`+(s.time?`, ${s.time}`:"")+envText;
   const m=await get("/api/messages");
   if(Array.isArray(m))$("log").innerHTML=m.map(x=>`<tr><td>${x.seq}</td><td>${x.to=="all"?"всем":who(x.to,x.to_name)}</td><td>${esc(x.text)}</td>`+
    `<td class="${x.state}">${names[x.state]||x.state}${x.from_pager?` (${who(x.from_pager,x.from_name)}, ${x.rssi} dBm)`:""}</td></tr>`).join("");
@@ -99,18 +99,35 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 
 <h2>Радио</h2>
 <div class="box">
-<div class="row"><select id="ch"></select><button class="sec" id="scan" type="button">Сканировать эфир</button></div>
+<div class="row"><input id="freq" list="freqs" placeholder="Частота, МГц (869.525)" inputmode="decimal">
+<button class="sec" id="scan" type="button">Сканировать эфир</button></div>
+<datalist id="freqs">
+<option value="869.525">EU868 869.4-869.65: 10% эфира, до 27 дБм</option>
+<option value="868.100">EU868 868.0-868.6: 1% эфира, до 14 дБм</option>
+<option value="868.300">EU868 868.0-868.6: 1% эфира, до 14 дБм</option>
+<option value="868.500">EU868 868.0-868.6: 1% эфира, до 14 дБм</option>
+<option value="867.100">EU868 865-868: 1% эфира, до 14 дБм</option>
+<option value="867.500">EU868 865-868: 1% эфира, до 14 дБм</option>
+<option value="867.900">EU868 865-868: 1% эфира, до 14 дБм</option>
+<option value="864.500">RU 864-865: до 14 дБм</option>
+<option value="868.900">RU 868.7-869.2: до 14 дБм</option>
+<option value="869.100">RU 868.7-869.2: до 14 дБм</option>
+</datalist>
 <select id="mode"></select>
+<input id="power" type="number" step="1" placeholder="Мощность, дБм (-9..22)">
+<div class="note">Мощность у каждого устройства своя. Что разрешено, зависит от страны и частоты: в EU868 почти везде
+14 дБм (25 мВт), в подполосе 869.4-869.65 МГц до 27 дБм; железо даёт не больше 22 дБм. Частота и режим должны
+совпадать на всех базах и пейджерах.</div>
 <div class="note">Режим: чем выше SF, тем дальше связь, но пакет дольше в эфире (на максимальном до 5-9 с на длинное
 сообщение) и приём на пейджере тратит больше батареи (на максимальном примерно в 4 раза). Каждая ступень даёт около
 +2.5 дБ, максимальный против среднего примерно вдвое дальше на открытой местности.</div>
 <div id="scanst" class="note"></div>
-<table id="scant" hidden><thead><tr><th>Канал</th><th>МГц</th><th>Шум ср.</th><th>Пик</th><th>LoRa</th><th></th></tr></thead><tbody id="scanr"></tbody></table>
+<table id="scant" hidden><thead><tr><th>МГц</th><th>Шум ср.</th><th>Пик</th><th>LoRa</th><th></th></tr></thead><tbody id="scanr"></tbody></table>
 <div class="row"><input id="key" placeholder="Ключ: 32 hex (пусто: общий ключ)" maxlength="32"><button class="sec" id="gen" type="button">Сгенерировать</button></div>
 <button id="rsave" type="button">Сохранить радио</button>
 <div id="rmsg" class="err"></div>
-<div class="note">Канал, режим и ключ должны совпадать на всех базах и пейджерах. На пейджере они задаются в CONFIG.TXT на диске PAGER.
-Чем ниже шум и меньше процент LoRa, тем свободнее канал.</div>
+<div class="note">Частота, режим и ключ должны совпадать на всех базах и пейджерах. На пейджере они задаются в CONFIG.TXT на диске PAGER.
+Скан проходит всю полосу 863-870 МГц шагом 125 кГц (около 35 с); вверху самые тихие частоты.</div>
 </div>
 
 <h2>Конфиг для пейджера</h2>
@@ -118,7 +135,7 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 <input id="pname" placeholder="Имя пейджера (до 16 байт, кириллица по 2 байта)">
 <button id="pdl" type="button">Скачать CONFIG.TXT</button>
 <div id="pmsg" class="err"></div>
-<div class="note">Канал, режим и ключ берутся с базы (сохранённые). Подключи пейджер по USB, появится диск PAGER.
+<div class="note">Частота, режим, мощность и ключ берутся с базы (сохранённые), мощность потом можно поправить в файле. Подключи пейджер по USB, появится диск PAGER.
 Скачай файл, скопируй его на диск PAGER с заменой и извлеки диск: пейджер покажет "Настройки сохранены".
 Файл должен называться ровно CONFIG.TXT (браузер может назвать повторную загрузку "CONFIG (1).TXT").
 Из окна входа в сеть на телефоне скачивание не работает: открой эту страницу в обычном браузере.</div>
@@ -126,6 +143,8 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 
 <h2>База</h2>
 <div class="box">
+<div class="row"><div id="btime" class="note" style="align-self:center">Время базы: ...</div>
+<button class="sec" id="tsync" type="button">Взять время с этого устройства</button></div>
 <input id="host" placeholder="Имя хоста (pager-base)">
 <select id="tz">
 <option value="EET-2">Калининград (UTC+2)</option><option value="MSK-3">Москва (UTC+3)</option>
@@ -152,9 +171,8 @@ async function load(){
  if(s.error){$("st").textContent=s.error+": введи текущий токен внизу";return}
  $("st").textContent=`Wi-Fi: ${netNames[s.wifi_state]||s.wifi_state}`+(s.wifi_ssid?` (${s.wifi_ssid})`:"")+(s.wifi_connected?`, IP ${s.ip}`:"")+`. Точка доступа: ${s.ap_ssid}`;
  if(document.activeElement!==$("ssid")&&!$("ssid").value)$("ssid").value=s.wifi_ssid;
- if(!$("ch").options.length){
-  $("ch").innerHTML=s.channels.map((f,i)=>`<option value="${i}">Канал ${i}: ${f.toFixed(4)} МГц</option>`).join("");
-  $("ch").value=s.channel;$("key").value=s.key;$("host").value=s.hostname;
+ if(!$("mode").options.length){
+  $("freq").value=s.freq;$("power").value=s.power;$("key").value=s.key;$("host").value=s.hostname;
   $("mode").innerHTML=s.modes.map((m,i)=>`<option value="${i}">Режим ${i}: ${m.name} (SF${m.sf})</option>`).join("");
   $("mode").value=s.mode;
   if(![...$("tz").options].some(o=>o.value==s.timezone))$("tz").add(new Option(s.timezone,s.timezone));
@@ -176,7 +194,7 @@ $("wsave").onclick=async()=>{
 };
 $("gen").onclick=()=>{const a=new Uint8Array(16);crypto.getRandomValues(a);$("key").value=[...a].map(b=>b.toString(16).padStart(2,"0")).join("")};
 $("rsave").onclick=async()=>{
- const [r,j]=await post("/api/settings",{channel:+$("ch").value,mode:+$("mode").value,key:$("key").value.trim()});
+ const [r,j]=await post("/api/settings",{freq:$("freq").value.trim(),mode:+$("mode").value,power:+$("power").value,key:$("key").value.trim()});
  msg("rmsg",r,j,"Сохранено. Поменяй CONFIG.TXT на пейджерах.");
 };
 $("bsave").onclick=async()=>{
@@ -185,6 +203,15 @@ $("bsave").onclick=async()=>{
  const [r,j]=await post("/api/settings",b);
  if(r.ok&&b.api_token){try{localStorage.setItem("tok",b.api_token)}catch(e){};$("tok").value=b.api_token}
  msg("bmsg",r,j,"Сохранено.");
+};
+const srcNames={ntp:"по NTP",browser:"с браузера",none:"не задано"};
+async function loadTime(){
+ const s=await get("/api/status");if(s.error)return;
+ $("btime").textContent=`Время базы: ${s.time||"не задано"} (${srcNames[s.time_source]||s.time_source})`;
+}
+$("tsync").onclick=async()=>{
+ const [r,j]=await post("/api/time",{unix_ms:Date.now()});
+ msg("bmsg",r,j,"Время установлено. Пейджеры возьмут его при следующем запросе времени.");loadTime();
 };
 $("reboot").onclick=async()=>{if(!confirm("Перезагрузить базу?"))return;const [r,j]=await post("/api/reboot",{});msg("bmsg",r,j,"Перезагружается...")};
 
@@ -196,7 +223,8 @@ function pagerConfig(){
  if(/[#\r\n]/.test(name))throw "Имя не должно содержать # и переводы строк";
  return ["# Настройки пейджера. Сохрани файл и извлеки диск, пейджер применит их сам.","#",
   "# name: имя на экране и на базе, до 16 байт (кириллица занимает 2 байта)","name="+name,"#",
-  "# channel: 0..3, должен совпадать с базой","#   0 = 868.7625, 1 = 868.8875, 2 = 869.0125, 3 = 869.1375 МГц","channel="+saved.channel,"#",
+  `# freq: частота в МГц (${saved.freq_min.toFixed(3)}..${saved.freq_max.toFixed(3)}), должна совпадать с базой`,"freq="+saved.freq,"#",
+  `# power: мощность передачи в дБм (${saved.power_min}..${saved.power_max}), у каждого устройства своя.`,"#   Какая мощность разрешена, зависит от страны и частоты.","power="+saved.power,"#",
   "# mode: режим передачи, должен совпадать с базой","#   0 = быстрый (SF7), 1 = средний (SF9), 2 = дальний (SF11),",
   "#   3 = максимальный (SF12, дальше всего, но приём тратит в ~4 раза больше)","mode="+saved.mode,"#",
   "# key: 32 hex-символа, тот же, что на базе.","# Пусто: общий ключ по умолчанию, сообщения может прочитать кто угодно.","key="+saved.key,""].join("\r\n");
@@ -217,15 +245,17 @@ $("pdl").onclick=()=>withConfig(async b=>{
 let scanTimer=null;
 async function pollScan(){
  const s=await get("/api/scan");if(s.error)return;
- $("scanst").textContent={idle:"",queued:"Ждём, пока база освободится...",running:`Сканирую канал ${s.channel}...`,done:"Готово."}[s.state]||"";
+ $("scanst").textContent={idle:"",queued:"Ждём, пока база освободится...",running:`Сканирую ${s.progress+1} из ${s.total}...`,done:"Готово. Показаны 12 самых тихих частот."}[s.state]||"";
  if(s.results&&s.results.length){
   $("scant").hidden=false;
-  $("scanr").innerHTML=s.results.map(x=>`<tr><td>${x.channel}${x.channel==s.current_channel?" (сейчас)":""}</td><td>${x.freq_mhz.toFixed(4)}</td>`+
+  // Quietest first: least LoRa activity, then lowest average noise.
+  const top=[...s.results].sort((a,b)=>a.lora_pct-b.lora_pct||a.rssi_avg-b.rssi_avg).slice(0,12);
+  $("scanr").innerHTML=top.map(x=>`<tr><td>${x.freq}</td>`+
    `<td>${x.rssi_avg} dBm</td><td>${x.rssi_max} dBm</td><td>${x.lora_pct}%</td>`+
-   `<td><button class="sec" type="button" onclick="$('ch').value=${x.channel}">выбрать</button></td></tr>`).join("");
+   `<td><button class="sec" type="button" onclick="$('freq').value='${x.freq}'">выбрать</button></td></tr>`).join("");
  }
  if(s.state=="queued"||s.state=="running")scanTimer=setTimeout(pollScan,1000);
 }
 $("scan").onclick=async()=>{const [r,j]=await post("/api/scan",{});if(!r.ok){$("scanst").textContent=j.error;return}clearTimeout(scanTimer);pollScan()};
-load();pollScan();setInterval(load,5000);
+load();loadTime();pollScan();setInterval(load,5000);setInterval(loadTime,5000);
 </script></body></html>)HTML";

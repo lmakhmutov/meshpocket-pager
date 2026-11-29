@@ -5,8 +5,8 @@
 // Button: short press marks the shown message read, then pages through it
 // and through older messages. Hold (0.8 s) jumps back to the newest.
 //
-// Settings (name, channel, key) come from CONFIG.TXT on the USB drive the
-// pager shows while plugged in.
+// Settings (name, frequency, mode, power, key) come from CONFIG.TXT on the
+// USB drive the pager shows while plugged in.
 
 #include <Adafruit_TinyUSB.h>
 #include <Arduino.h>
@@ -606,7 +606,8 @@ bool applyConfigFromDisk() {
         redraw(Refresh::Auto);
         return false;
     }
-    bool same = strcmp(next.name, cfg.name) == 0 && next.channel == cfg.channel && next.mode == cfg.mode &&
+    bool same = strcmp(next.name, cfg.name) == 0 && next.freqKHz == cfg.freqKHz && next.mode == cfg.mode &&
+                next.power == cfg.power &&
                 next.keySet == cfg.keySet && memcmp(next.key, cfg.key, sizeof(cfg.key)) == 0;
     if (same) return false;
 
@@ -614,12 +615,13 @@ bool applyConfigFromDisk() {
     bool saved = saveConfig(cfg);
     cipher.setKey(cfg.keySet ? cfg.key : pager::kDefaultKey);
     radio.standby();
-    pager::configureRadio(radio, cfg.channel, cfg.mode);
+    pager::configureRadio(radio, cfg.freqKHz, cfg.mode, cfg.power);
 
     char msg[200];  // Cyrillic takes two bytes a letter
-    snprintf(msg, sizeof(msg), "Настройки %s: имя %s, канал %d, режим %s, ключ %s",
-             saved ? "сохранены" : "НЕ сохранены", cfg.name[0] ? cfg.name : "-", cfg.channel,
-             pager::modeName(cfg.mode), cfg.keySet ? "свой" : "общий");
+    snprintf(msg, sizeof(msg), "Настройки %s: имя %s, %lu.%03lu МГц, %s, %d дБм, ключ %s",
+             saved ? "сохранены" : "НЕ сохранены", cfg.name[0] ? cfg.name : "-",
+             (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000),
+             pager::modeName(cfg.mode), cfg.power, cfg.keySet ? "свой" : "общий");
     addLocalMessage(msg);
     redraw(Refresh::Auto);
     // Tell the bases our (possibly new) name and pick up the time.
@@ -690,11 +692,12 @@ void setup() {
     text.begin(display);
 
     SPI.begin();
-    int16_t st = radio.begin(pager::channelFreq(cfg.channel), pager::kBandwidthKHz,
+    int16_t st = radio.begin(pager::freqMHz(cfg.freqKHz), pager::kBandwidthKHz,
                              pager::modeSF(cfg.mode), pager::kCodingRate, pager::kSyncWord,
-                             pager::kTxPowerDbm, pager::modePreambleSymbols(cfg.mode),
+                             cfg.power, pager::modePreambleSymbols(cfg.mode),
                              pager::kTcxoVoltage, false);
     if (st == RADIOLIB_ERR_NONE) st = radio.setDio2AsRfSwitch(true);
+    if (st == RADIOLIB_ERR_NONE) st = pager::configureRadio(radio, cfg.freqKHz, cfg.mode, cfg.power);
     if (st != RADIOLIB_ERR_NONE) {
         historyHead = 0;
         historyCount = 1;

@@ -9,12 +9,22 @@
 
 namespace pager {
 
-// Radio. The Russian SRD band 868.7-869.2 MHz (25 mW) holds four 125 kHz
-// channels; the channel is picked once and set the same on bases and pagers.
+// Radio. Any frequency the 868 MHz hardware covers (863-870 MHz), set in kHz
+// and the same on bases and pagers. Which frequencies and powers are legal
+// depends on the country; the firmware only enforces the hardware limits.
+// Default: EU868 sub-band 869.4-869.65 MHz (10% duty cycle, up to 27 dBm).
 constexpr float kBandwidthKHz = 125.0f;
-constexpr int kChannelCount = 4;
-constexpr int kDefaultChannel = 2;
-inline float channelFreq(int ch) { return 868.7625f + 0.125f * ch; }
+constexpr uint32_t kFreqMinKHz = 863000 + 63;  // 125 kHz channel inside 863-870 MHz
+constexpr uint32_t kFreqMaxKHz = 870000 - 63;
+constexpr uint32_t kDefaultFreqKHz = 869525;
+inline bool validFreq(uint32_t khz) { return khz >= kFreqMinKHz && khz <= kFreqMaxKHz; }
+inline float freqMHz(uint32_t khz) { return khz / 1000.0f; }
+
+// Per device, need not match. SX1262 hardware range.
+constexpr int8_t kTxPowerMinDbm = -9;
+constexpr int8_t kTxPowerMaxDbm = 22;
+constexpr int8_t kDefaultTxPowerDbm = 14;
+inline bool validPower(int dbm) { return dbm >= kTxPowerMinDbm && dbm <= kTxPowerMaxDbm; }
 
 // Modem modes: higher SF reaches further (~2.5 dB per step) but each packet
 // stays on air longer and the pager's receiver is awake a larger share of
@@ -32,7 +42,6 @@ inline const char* modeName(int mode) {
 
 constexpr uint8_t kCodingRate = 7;     // 4/7
 constexpr uint8_t kSyncWord = 0x12;    // private network
-constexpr int8_t kTxPowerDbm = 14;     // 25 mW
 constexpr float kTcxoVoltage = 1.8f;   // both boards power the TCXO from DIO3
 
 // The pager listens in RX duty-cycle mode and wakes for kMinRxSymbols at a
@@ -49,13 +58,36 @@ inline uint16_t modePreambleSymbols(int mode) {
     return (uint16_t)(ms[mode] / symbolMs) + kMinRxSymbols;
 }
 
-// Sets frequency, SF and preamble for a channel and mode. The radio must be
-// in standby.
-inline int16_t configureRadio(SX1262& radio, int channel, int mode) {
-    int16_t st = radio.setFrequency(channelFreq(channel));
+// Sets frequency, SF, preamble and TX power. The radio must be in standby.
+inline int16_t configureRadio(SX1262& radio, uint32_t freqKHz, int mode, int powerDbm) {
+    int16_t st = radio.setFrequency(freqMHz(freqKHz));
     if (st == RADIOLIB_ERR_NONE) st = radio.setSpreadingFactor(modeSF(mode));  // LDRO follows automatically
     if (st == RADIOLIB_ERR_NONE) st = radio.setPreambleLength(modePreambleSymbols(mode));
+    if (st == RADIOLIB_ERR_NONE) st = radio.setOutputPower(powerDbm);
+    // begin() limits PA current to 60 mA, which clips the output above
+    // about 15 dBm. 140 mA covers the full 22 dBm.
+    if (st == RADIOLIB_ERR_NONE) st = radio.setCurrentLimit(140);
     return st;
+}
+
+// channel=0..3 from older CONFIG.TXT files: 868.7625 + 0.125 * ch MHz,
+// rounded to the nearest kHz.
+inline uint32_t legacyChannelKHz(int ch) { return (8687625 + 1250 * ch + 5) / 10; }
+
+// "869.525" -> 869525. Up to three decimals; false on anything else.
+inline bool parseFreqMHz(const char* s, uint32_t& khz) {
+    uint32_t whole = 0, frac = 0;
+    int digits = 0, fracDigits = 0;
+    while (*s >= '0' && *s <= '9' && digits < 4) whole = whole * 10 + (*s++ - '0'), digits++;
+    if (!digits) return false;
+    if (*s == '.' || *s == ',') {
+        s++;
+        while (*s >= '0' && *s <= '9' && fracDigits < 3) frac = frac * 10 + (*s++ - '0'), fracDigits++;
+    }
+    if (*s) return false;
+    while (fracDigits++ < 3) frac *= 10;
+    khz = whole * 1000 + frac;
+    return true;
 }
 
 constexpr uint16_t kBroadcast = 0xFFFF;

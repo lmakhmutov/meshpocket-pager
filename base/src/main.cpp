@@ -9,16 +9,17 @@
 //
 // HTTP:
 //   GET  /               send form and message log
-//   GET  /setup          WiFi, radio channel scan, key, base settings
+//   GET  /setup          WiFi, radio frequency scan, key, base settings
 //   POST /api/send       {"text": "...", "to": "Маша" or "1A2B"}; without "to" (or "") it is a broadcast
 //   GET  /api/messages   recent messages with their state
 //   GET  /api/pagers     pagers heard so far, with names
 //   GET  /api/status     base ID, IP, queue length, time
 //   GET  /api/settings   all settings (WiFi password excluded)
-//   POST /api/settings   any subset of: wifi_ssid, wifi_pass, channel, mode, key,
-//                        hostname, timezone, api_token
+//   POST /api/settings   any subset of: wifi_ssid, wifi_pass, freq (MHz), mode,
+//                        power (dBm), key, hostname, timezone, api_token
 //   GET  /api/wifi/scan  nearby WiFi networks
-//   POST /api/scan       start a radio channel scan; GET /api/scan for results
+//   POST /api/scan       start a scan of 863-870 MHz; GET /api/scan for results
+//   POST /api/time       {"unix_ms": ...}: set the clock from the browser (no internet)
 //   POST /api/reboot
 // With an API token set, /api/* needs "Authorization: Bearer <token>".
 //
@@ -39,6 +40,8 @@
 #include <U8g2lib.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <esp_sntp.h>
+#include <sys/time.h>
 
 #include "pager_proto.h"
 #include "web_page.h"
@@ -62,8 +65,15 @@ constexpr int kMaxTries = 3;
 constexpr int kLogSize = 16;              // ring of recent messages, indexed by seq
 constexpr int kMaxQueued = kLogSize / 2;  // so queued entries are never overwritten
 constexpr int kMaxPagers = 16;
-constexpr uint32_t kScanRssiMs = 2000;  // per channel: noise level
-constexpr uint32_t kScanCadMs = 2000;   // per channel: LoRa preamble detection
+// The scan steps through the whole band in 125 kHz channels on a grid that
+// contains the default 869.525 MHz.
+constexpr uint32_t kScanStepKHz = 125;
+constexpr uint32_t kScanStartKHz =
+    pager::kDefaultFreqKHz - (pager::kDefaultFreqKHz - pager::kFreqMinKHz) / kScanStepKHz * kScanStepKHz;
+constexpr int kScanCount = (pager::kFreqMaxKHz - kScanStartKHz) / kScanStepKHz + 1;
+constexpr uint32_t kScanRssiMs = 300;  // per frequency: noise level
+constexpr uint32_t kScanCadMs = 300;   // per frequency: LoRa preamble detection
+inline uint32_t scanFreqKHz(int i) { return kScanStartKHz + i * kScanStepKHz; }
 
 constexpr uint32_t kStaConnectMs = 30000;     // give up on the saved network after this
 constexpr uint32_t kStaRetryMs = 5 * 60000;   // retry it from AP mode while nobody is on the AP
@@ -102,8 +112,9 @@ uint16_t txSeq = 0;
 
 // Everything the user can change, kept in NVS.
 struct {
-    int channel = pager::kDefaultChannel;
+    uint32_t freqKHz = pager::kDefaultFreqKHz;
     int mode = pager::kDefaultMode;
+    int power = pager::kDefaultTxPowerDbm;
     bool keySet = false;  // false: pager::kDefaultKey
     uint8_t key[pager::kKeyLen] = {};
     String wifiSsid;
@@ -181,7 +192,7 @@ struct ScanResult {
 enum class ScanState { Idle, Queued, Running, Done };
 ScanState scanState = ScanState::Idle;
 int scanChannelNow = -1;
-ScanResult scanResults[pager::kChannelCount];
+ScanResult scanResults[kScanCount];
 
 // Copies at most cap-1 bytes without splitting a UTF-8 character.
 void copyUtf8(char* dst, size_t cap, const char* src) {
@@ -319,11 +330,17 @@ const char* pagerName(uint16_t id) {
     return p && p->name[0] ? p->name : nullptr;
 }
 
+// Where the clock came from; NTP overrides a browser setting when it syncs.
+const char* volatile timeSource = "none";
+void onNtpSync(struct timeval*) { timeSource = "ntp"; }
+
 // ---- Settings ----
 
 void loadSettings() {
-    cfg.channel = prefs.getInt("channel", pager::kDefaultChannel);
-    if (cfg.channel < 0 || cfg.channel >= pager::kChannelCount) cfg.channel = pager::kDefaultChannel;
+    cfg.freqKHz = prefs.getUInt("freq_khz", pager::kDefaultFreqKHz);
+    if (!pager::validFreq(cfg.freqKHz)) cfg.freqKHz = pager::kDefaultFreqKHz;
+    cfg.power = prefs.getInt("power", pager::kDefaultTxPowerDbm);
+    if (!pager::validPower(cfg.power)) cfg.power = pager::kDefaultTxPowerDbm;
     cfg.mode = prefs.getInt("mode", pager::kDefaultMode);
     if (cfg.mode < 0 || cfg.mode >= pager::kModeCount) cfg.mode = pager::kDefaultMode;
     cfg.keySet = prefs.getBytes("key", cfg.key, sizeof(cfg.key)) == sizeof(cfg.key);
@@ -337,10 +354,13 @@ void loadSettings() {
 void applyRadioConfig() {
     cipher.setKey(cfg.keySet ? cfg.key : pager::kDefaultKey);
     radio.standby();
-    pager::configureRadio(radio, cfg.channel, cfg.mode);
+    pager::configureRadio(radio, cfg.freqKHz, cfg.mode, cfg.power);
 }
 
-void applyTimezone() { configTzTime(cfg.timezone.c_str(), "pool.ntp.org", "time.cloudflare.com"); }
+void applyTimezone() {
+    sntp_set_time_sync_notification_cb(onNtpSync);
+    configTzTime(cfg.timezone.c_str(), "pool.ntp.org", "time.cloudflare.com");
+}
 
 // ---- Display ----
 
@@ -362,10 +382,12 @@ void draw() {
     }
 
     oled.clearBuffer();
-    oled.setFont(u8g2_font_5x8_t_cyrillic);
-    // The ID is in the AP name and on the web page; no room for it here.
-    snprintf(line, sizeof(line), "%s к%d р%d", clock, cfg.channel, cfg.mode);
-    oled.setCursor(0, 7);
+    // "12:34 869.525 р1" is 16 characters: the 4x6 font fits exactly. The ID
+    // is in the AP name and on the web page.
+    oled.setFont(u8g2_font_4x6_t_cyrillic);
+    snprintf(line, sizeof(line), "%s %lu.%03lu р%d", clock, (unsigned long)(cfg.freqKHz / 1000),
+             (unsigned long)(cfg.freqKHz % 1000), cfg.mode);
+    oled.setCursor(0, 6);
     oled.print(line);
 
     // The 4x6 font fits 16 characters: enough for an IP or the AP name.
@@ -785,20 +807,20 @@ void checkTimeout() {
 
 // ---- Channel scan ----
 
-// Measures each channel: average and peak RSSI while listening, then how
-// often CAD sees a LoRa preamble at our SF. Blocks for a few seconds per
-// channel but keeps the web server answering.
+// Measures each 125 kHz channel of the band: average and peak RSSI while
+// listening, then how often CAD sees a LoRa preamble at our SF. Takes about
+// half a minute but keeps the web server answering.
 void runScan() {
     scanState = ScanState::Running;
-    for (int ch = 0; ch < pager::kChannelCount; ch++) {
+    for (int ch = 0; ch < kScanCount; ch++) {
         scanChannelNow = ch;
         ScanResult& r = scanResults[ch];
         r = ScanResult{};
-        snprintf(status, sizeof(status), "скан к%d", ch);
+        snprintf(status, sizeof(status), "скан %d/%d", ch + 1, kScanCount);
         draw();
 
         radio.standby();
-        radio.setFrequency(pager::channelFreq(ch));
+        radio.setFrequency(pager::freqMHz(scanFreqKHz(ch)));
         radio.startReceive();
         double sum = 0;
         int samples = 0;
@@ -826,7 +848,7 @@ void runScan() {
     scanChannelNow = -1;
     scanState = ScanState::Done;
     radio.standby();
-    pager::configureRadio(radio, cfg.channel, cfg.mode);
+    pager::configureRadio(radio, cfg.freqKHz, cfg.mode, cfg.power);
     radioIrq = false;
     snprintf(status, sizeof(status), "скан готов");
     draw();
@@ -954,7 +976,8 @@ void apiStatus() {
     doc["wifi_rssi"] = WiFi.RSSI();
     doc["queued"] = queuedCount();
     doc["uptime_s"] = millis() / 1000;
-    doc["channel"] = cfg.channel;
+    doc["freq_mhz"] = pager::freqMHz(cfg.freqKHz);
+    doc["power_dbm"] = cfg.power;
     doc["mode"] = cfg.mode;
     doc["mode_name"] = pager::modeName(cfg.mode);
     JsonObject s = doc["sensor"].to<JsonObject>();
@@ -980,7 +1003,26 @@ void apiStatus() {
         strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &lt);
         doc["time"] = buf;
     }
+    doc["time_source"] = timeSource;
     sendJson(200, doc);
+}
+
+void apiTime() {
+    if (!authorized()) return;
+    JsonDocument req;
+    if (!readJsonBody(req)) return;
+    JsonVariant v = req["unix_ms"];
+    // 2023-11 .. 2036: catches seconds sent instead of milliseconds, and
+    // stays clear of the 32-bit time_t limit in 2038.
+    if (!v.is<double>() || v.as<double>() < 1.7e12 || v.as<double>() > 2.1e12) {
+        return sendError(400, "unix_ms must be milliseconds since 1970");
+    }
+    uint64_t ms = (uint64_t)v.as<double>();
+    struct timeval tv = {(time_t)(ms / 1000), (suseconds_t)((ms % 1000) * 1000)};
+    settimeofday(&tv, nullptr);
+    timeSource = "browser";
+    draw();
+    apiStatus();
 }
 
 void settingsJson(JsonDocument& doc) {
@@ -990,9 +1032,14 @@ void settingsJson(JsonDocument& doc) {
     doc["wifi_connected"] = WiFi.status() == WL_CONNECTED;
     doc["ip"] = WiFi.localIP().toString();
     doc["ap_ssid"] = apSsid;
-    doc["channel"] = cfg.channel;
-    JsonArray freqs = doc["channels"].to<JsonArray>();
-    for (int ch = 0; ch < pager::kChannelCount; ch++) freqs.add(pager::channelFreq(ch));
+    char freq[12];
+    snprintf(freq, sizeof(freq), "%lu.%03lu", (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000));
+    doc["freq"] = freq;  // string, so "869.525" does not come back as 869.5250000001
+    doc["freq_min"] = pager::freqMHz(pager::kFreqMinKHz);
+    doc["freq_max"] = pager::freqMHz(pager::kFreqMaxKHz);
+    doc["power"] = cfg.power;
+    doc["power_min"] = pager::kTxPowerMinDbm;
+    doc["power_max"] = pager::kTxPowerMaxDbm;
     doc["mode"] = cfg.mode;
     JsonArray modes = doc["modes"].to<JsonArray>();
     for (int m = 0; m < pager::kModeCount; m++) {
@@ -1022,20 +1069,34 @@ void apiSettingsPost() {
     JsonDocument req;
     if (!readJsonBody(req)) return;
 
-    JsonVariant ch = req["channel"];
+    JsonVariant fq = req["freq"];
     JsonVariant md = req["mode"];
+    JsonVariant pw = req["power"];
     JsonVariant k = req["key"];
     // The scan serves HTTP between measurements; retuning now would spoil it.
-    if ((!ch.isNull() || !md.isNull() || !k.isNull()) &&
+    if ((!fq.isNull() || !md.isNull() || !pw.isNull() || !k.isNull()) &&
         (scanState == ScanState::Queued || scanState == ScanState::Running)) {
-        return sendError(409, "channel scan in progress");
+        return sendError(409, "frequency scan in progress");
     }
     if (!md.isNull() && (!md.is<int>() || md.as<int>() < 0 || md.as<int>() >= pager::kModeCount)) {
         return sendError(400, "mode must be 0..3");
     }
-    if (!ch.isNull()) {
-        if (!ch.is<int>() || ch.as<int>() < 0 || ch.as<int>() >= pager::kChannelCount) {
-            return sendError(400, "channel must be 0..3");
+    if (!pw.isNull() && (!pw.is<int>() || !pager::validPower(pw.as<int>()))) {
+        return sendError(400, "power must be -9..22 dBm");
+    }
+    uint32_t freqKHz = cfg.freqKHz;
+    if (!fq.isNull()) {
+        // "869.525" or 869.525
+        char buf[16];
+        if (fq.is<const char*>()) {
+            snprintf(buf, sizeof(buf), "%s", fq.as<const char*>());
+        } else if (fq.is<float>()) {
+            snprintf(buf, sizeof(buf), "%.3f", fq.as<float>());
+        } else {
+            buf[0] = 0;
+        }
+        if (!pager::parseFreqMHz(buf, freqKHz) || !pager::validFreq(freqKHz)) {
+            return sendError(400, "freq must be in MHz within 863.063..869.937");
         }
     }
     uint8_t key[pager::kKeyLen];
@@ -1072,9 +1133,14 @@ void apiSettingsPost() {
     }
 
     bool radioChanged = false, wifiChanged = false;
-    if (!ch.isNull()) {
-        cfg.channel = ch.as<int>();
-        prefs.putInt("channel", cfg.channel);
+    if (!fq.isNull()) {
+        cfg.freqKHz = freqKHz;
+        prefs.putUInt("freq_khz", cfg.freqKHz);
+        radioChanged = true;
+    }
+    if (!pw.isNull()) {
+        cfg.power = pw.as<int>();
+        prefs.putInt("power", cfg.power);
         radioChanged = true;
     }
     if (!md.isNull()) {
@@ -1121,7 +1187,7 @@ void apiSettingsPost() {
     if (radioChanged) {
         applyRadioConfig();
         listen();
-        snprintf(status, sizeof(status), "к%d р%d", cfg.channel, cfg.mode);
+        snprintf(status, sizeof(status), "р%d %dдБм", cfg.mode, cfg.power);
     }
     if (wifiChanged) reconnectRequested = true;  // after this response is sent
     draw();
@@ -1167,16 +1233,18 @@ void apiScanGet() {
     static const char* names[] = {"idle", "queued", "running", "done"};
     JsonDocument doc;
     doc["state"] = names[(int)scanState];
-    doc["channel"] = scanChannelNow;
-    doc["current_channel"] = cfg.channel;
+    doc["progress"] = scanChannelNow < 0 ? 0 : scanChannelNow;
+    doc["total"] = kScanCount;
     if (scanState == ScanState::Done || scanState == ScanState::Running) {
         JsonArray arr = doc["results"].to<JsonArray>();
-        int last = scanState == ScanState::Done ? pager::kChannelCount : scanChannelNow;
+        int last = scanState == ScanState::Done ? kScanCount : scanChannelNow;
         for (int ch = 0; ch < last; ch++) {
             const ScanResult& r = scanResults[ch];
             JsonObject o = arr.add<JsonObject>();
-            o["channel"] = ch;
-            o["freq_mhz"] = pager::channelFreq(ch);
+            char freq[12];
+            snprintf(freq, sizeof(freq), "%lu.%03lu", (unsigned long)(scanFreqKHz(ch) / 1000),
+                     (unsigned long)(scanFreqKHz(ch) % 1000));
+            o["freq"] = freq;
             o["rssi_avg"] = round(r.rssiAvg * 10) / 10;
             o["rssi_max"] = round(r.rssiMax * 10) / 10;
             o["lora_pct"] = r.cadTries ? round(1000.0 * r.cadHits / r.cadTries) / 10 : 0;
@@ -1216,6 +1284,7 @@ void setupHttp() {
     server.on("/api/scan", HTTP_GET, apiScanGet);
     server.on("/api/scan", HTTP_POST, apiScanPost);
     server.on("/api/reboot", HTTP_POST, apiReboot);
+    server.on("/api/time", HTTP_POST, apiTime);
     server.onNotFound([] {
         // Captive portal: phones probe random URLs on the AP; send them to setup.
         if (viaAp() && !server.uri().startsWith("/api/")) {
@@ -1296,11 +1365,12 @@ void setup() {
 
     splash("радио");
     loraSpi.begin(kLoraSck, kLoraMiso, kLoraMosi, kLoraNss);
-    int16_t st = radio.begin(pager::channelFreq(cfg.channel), pager::kBandwidthKHz,
+    int16_t st = radio.begin(pager::freqMHz(cfg.freqKHz), pager::kBandwidthKHz,
                              pager::modeSF(cfg.mode), pager::kCodingRate, pager::kSyncWord,
-                             pager::kTxPowerDbm, pager::modePreambleSymbols(cfg.mode),
+                             cfg.power, pager::modePreambleSymbols(cfg.mode),
                              pager::kTcxoVoltage, false);
     if (st == RADIOLIB_ERR_NONE) st = radio.setDio2AsRfSwitch(true);
+    if (st == RADIOLIB_ERR_NONE) st = pager::configureRadio(radio, cfg.freqKHz, cfg.mode, cfg.power);
     if (st != RADIOLIB_ERR_NONE) {
         snprintf(status, sizeof(status), "радио: %d", st);
         draw();
@@ -1320,7 +1390,8 @@ void setup() {
         setNet(Net::Connecting);
     }
 
-    Serial.printf("base %04X ready, channel %d\n", myId, cfg.channel);
+    Serial.printf("base %04X ready, %.3f MHz, mode %d, %d dBm\n", myId, pager::freqMHz(cfg.freqKHz), cfg.mode,
+                  cfg.power);
     draw();
     listen();
 }
@@ -1363,7 +1434,7 @@ void loop() {
         env.nextSend = millis() + kEnvEveryMs;
         if (readSensor()) sendEnv();
     }
-    // A scan takes the radio off the channel for ~16 s, so only when idle.
+    // A scan takes the radio off our frequency for ~35 s, so only when idle.
     if (idle && scanState == ScanState::Queued) runScan();
     startNext();
 

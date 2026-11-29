@@ -61,14 +61,31 @@ bool parseConfig(const char* text, size_t len, Config& out, char* err, size_t er
                 return false;
             }
             strcpy(cfg.name, val);
-        } else if (strcmp(key, "channel") == 0) {
-            char* end;
-            long ch = strtol(val, &end, 10);
-            if (!*val || *end || ch < 0 || ch >= pager::kChannelCount) {
-                snprintf(err, errLen, "channel: 0..%d", pager::kChannelCount - 1);
+        } else if (strcmp(key, "freq") == 0) {
+            uint32_t khz;
+            if (!pager::parseFreqMHz(val, khz) || !pager::validFreq(khz)) {
+                snprintf(err, errLen, "freq: МГц от %.3f до %.3f", pager::freqMHz(pager::kFreqMinKHz),
+                         pager::freqMHz(pager::kFreqMaxKHz));
                 return false;
             }
-            cfg.channel = ch;
+            cfg.freqKHz = khz;
+        } else if (strcmp(key, "channel") == 0) {
+            // Older firmware used fixed channels; keep such files working.
+            char* end;
+            long ch = strtol(val, &end, 10);
+            if (!*val || *end || ch < 0 || ch > 3) {
+                snprintf(err, errLen, "channel устарел, используй freq=");
+                return false;
+            }
+            cfg.freqKHz = pager::legacyChannelKHz(ch);
+        } else if (strcmp(key, "power") == 0) {
+            char* end;
+            long p = strtol(val, &end, 10);
+            if (!*val || *end || !pager::validPower(p)) {
+                snprintf(err, errLen, "power: дБм от %d до %d", pager::kTxPowerMinDbm, pager::kTxPowerMaxDbm);
+                return false;
+            }
+            cfg.power = p;
         } else if (strcmp(key, "mode") == 0) {
             char* end;
             long m = strtol(val, &end, 10);
@@ -108,9 +125,12 @@ size_t formatConfig(const Config& cfg, char* buf, size_t cap) {
                      "# name: имя на экране и на базе, до %u байт (кириллица занимает 2 байта)\r\n"
                      "name=%s\r\n"
                      "#\r\n"
-                     "# channel: 0..%d, должен совпадать с базой\r\n"
-                     "#   0 = 868.7625, 1 = 868.8875, 2 = 869.0125, 3 = 869.1375 МГц\r\n"
-                     "channel=%d\r\n"
+                     "# freq: частота в МГц (%.3f..%.3f), должна совпадать с базой\r\n"
+                     "freq=%lu.%03lu\r\n"
+                     "#\r\n"
+                     "# power: мощность передачи в дБм (%d..%d), у каждого устройства своя.\r\n"
+                     "#   Какая мощность разрешена, зависит от страны и частоты.\r\n"
+                     "power=%d\r\n"
                      "#\r\n"
                      "# mode: режим передачи, должен совпадать с базой\r\n"
                      "#   0 = быстрый (SF7), 1 = средний (SF9), 2 = дальний (SF11),\r\n"
@@ -120,7 +140,10 @@ size_t formatConfig(const Config& cfg, char* buf, size_t cap) {
                      "# key: 32 hex-символа, тот же, что на базе.\r\n"
                      "# Пусто: общий ключ по умолчанию, сообщения может прочитать кто угодно.\r\n"
                      "key=%s\r\n",
-                     (unsigned)pager::kMaxName, cfg.name, pager::kChannelCount - 1, cfg.channel, cfg.mode, key);
+                     (unsigned)pager::kMaxName, cfg.name, pager::freqMHz(pager::kFreqMinKHz),
+                     pager::freqMHz(pager::kFreqMaxKHz), (unsigned long)(cfg.freqKHz / 1000),
+                     (unsigned long)(cfg.freqKHz % 1000), pager::kTxPowerMinDbm, pager::kTxPowerMaxDbm, cfg.power,
+                     cfg.mode, key);
     return n < 0 ? 0 : min((size_t)n, cap - 1);
 }
 
