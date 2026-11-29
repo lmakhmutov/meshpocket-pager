@@ -216,6 +216,7 @@ function msg(id,r,j,ok){$(id).className=r.ok?"ok":"err";$(id).textContent=r.ok?o
 async function load(){
  const s=await get("/api/settings");
  if(s.error){$("st").textContent=s.error+": введи текущий токен внизу";return}
+ if(s.freq_moved_from)$("rmsg").textContent=`Частота ${s.freq_moved_from.toFixed(3)} МГц не входит в каналы региона, база перешла на ${s.freq}. Выбери канал и перевыпусти прошивку пейджеров.`;
  $("st").textContent=`Wi-Fi: ${netNames[s.wifi_state]||s.wifi_state}`+(s.wifi_ssid?` (${s.wifi_ssid})`:"")+(s.wifi_connected?`, IP ${s.ip}`:"")+`. Точка доступа: ${s.ap_ssid}`;
  if(document.activeElement!==$("ssid")&&!$("ssid").value)$("ssid").value=s.wifi_ssid;
  if(!$("mode").options.length){
@@ -337,10 +338,14 @@ function powerInfo(){
  const max=c?c.max_dbm:22;
  $("power").min=-9;$("power").max=max;
  if(+$("power").value>max)$("power").value=max;
- $("chinfo").textContent=c?`Канал ${c.freq} МГц: мощность до ${c.max_dbm} дБм`+(c.duty_pct?`, не больше ${c.duty_pct}% времени в эфире`:"")+".":"Мощность от -9 до 22 дБм.";
+ let t=c?`Канал ${c.freq} МГц: мощность до ${c.max_dbm} дБм`+(c.duty_pct?`, не больше ${c.duty_pct}% времени в эфире`:"")+".":"Мощность от -9 до 22 дБм.";
+ // With ~1-2 s preambles one message is 1-12 s on air; 0.1 % is 3.6 s an hour.
+ if(c&&c.duty_pct&&c.duty_pct<10)t+=` Внимание: с длинной преамбулой пейджера на ${c.duty_pct}% помещается лишь несколько сообщений в час`+(+$("mode").value>=2?", на дальних режимах почти ни одного":"")+". Для активной работы лучше 869.525 МГц (10%).";
+ $("chinfo").textContent=t;
 }
 $("region").onchange=()=>fillChannels("");
 $("chan").onchange=powerInfo;
+$("mode").addEventListener("change",powerInfo);
 
 let scanTimer=null;
 async function pollScan(){

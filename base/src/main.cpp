@@ -151,6 +151,7 @@ volatile bool rtcNeedsWrite = false;  // set when the clock is synced, written i
 volatile bool radioIrq = false;
 uint16_t myId;
 uint16_t txSeq = 0;
+uint32_t freqMovedFromKHz = 0;  // set when loadSettings() had to move the frequency
 // seq for TIME and Env broadcasts, so their CTR counter blocks differ even if
 // two random nonces collide.
 uint16_t serviceSeq = 0;
@@ -505,6 +506,19 @@ void loadSettings() {
     if (cfg.mode < 0 || cfg.mode >= pager::kModeCount) cfg.mode = pager::kDefaultMode;
     cfg.region = prefs.getString("region", regions::kDefaultRegion);
     if (!regions::find(cfg.region.c_str())) cfg.region = regions::kDefaultRegion;
+    // Never run outside the plan: a frequency from older firmware or another
+    // region moves to the region's first channel, power to its limit.
+    const regions::Region* reg = regions::find(cfg.region.c_str());
+    if (reg->count) {
+        const regions::Channel* ch = regions::channel(*reg, cfg.freqKHz);
+        if (!ch) {
+            ch = regions::channel(*reg, pager::kDefaultFreqKHz);
+            if (!ch) ch = &reg->channels[0];
+            freqMovedFromKHz = cfg.freqKHz;  // pagers on the old one go quiet: say so
+            cfg.freqKHz = ch->khz;
+        }
+        if (cfg.power > ch->maxDbm) cfg.power = ch->maxDbm;
+    }
     cfg.keySet = prefs.getBytes("key", cfg.key, sizeof(cfg.key)) == sizeof(cfg.key);
     // No shared default key on the base: pagers get the key with their
     // firmware, so a fresh base makes its own.
@@ -885,6 +899,8 @@ bool readSensor() {
 
 void listen() { radio.startReceive(); }
 
+// Back to RX straight after the TX, before any bookkeeping (MQTT, OLED):
+// a pager answers within ~10-15 ms with a short preamble.
 void radioSend(const pager::Packet& pkt) {
     uint8_t buf[pager::kMaxPacket];
     size_t n = cipher.seal(pkt, buf, sizeof(buf));
@@ -893,6 +909,7 @@ void radioSend(const pager::Packet& pkt) {
     int16_t st = radio.transmit(buf, n);
     digitalWrite(kLed, LOW);
     radio.setDio1Action(onRadioIrq);
+    listen();
     if (st != RADIOLIB_ERR_NONE) Serial.printf("tx failed: %d\n", st);
 }
 
@@ -929,7 +946,6 @@ void sendTime() {
 
     setStatus("время > %04X", timeReply.dst);
     draw();
-    listen();
 }
 
 // Broadcast, no ACK: a lost reading is replaced 10 minutes later.
@@ -947,7 +963,6 @@ void sendEnv() {
     pager::put16(pkt.payload + 4, (uint16_t)lroundf(env.pressureHpa * 10));
     radioSend(pkt);
     Serial.printf("env %.1f C %.1f %% %.1f hPa sent\n", env.tempC, env.humidity, env.pressureHpa);
-    listen();
 }
 
 void transmit(Outgoing& m) {
@@ -974,7 +989,6 @@ void transmit(Outgoing& m) {
     m.deadline = millis() + wait;
     setStatus("#%03u отправка %d/%d", m.seq % 1000, m.tries, kMaxTries);
     draw();
-    listen();
 }
 
 void saveMessages() {
@@ -1190,7 +1204,7 @@ void handlePacket() {
         if (timeValid() && !timeReply.pending) {
             timeReply.pending = true;
             timeReply.dst = pkt.src;
-            timeReply.at = millis() + (esp_random() % pager::kBroadcastAckSlots) * pager::ackSlotMs(cfg.mode);
+            timeReply.at = millis() + (esp_random() % pager::kBroadcastAckSlots) * pager::timeSlotMs(cfg.mode);
         }
         return;
     }
@@ -1578,6 +1592,7 @@ void settingsJson(JsonDocument& doc) {
     snprintf(freq, sizeof(freq), "%lu.%03lu", (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000));
     doc["freq"] = freq;  // string, so "869.525" does not come back as 869.5250000001
     doc["region"] = cfg.region;
+    if (freqMovedFromKHz) doc["freq_moved_from"] = pager::freqMHz(freqMovedFromKHz);
     JsonArray regs = doc["regions"].to<JsonArray>();
     for (const regions::Region& r : regions::kRegions) {
         JsonObject o = regs.add<JsonObject>();
@@ -1668,8 +1683,9 @@ int applySettings(JsonObjectConst req, const char*& err) {
         }
     }
     // The resulting frequency and power must fit the (new) region's plan.
+    // Checked only when one of them changes, so other settings still save.
     int power = pw.isNull() ? cfg.power : pw.as<int>();
-    if (region->count) {
+    if (region->count && (!rg.isNull() || !fq.isNull() || !pw.isNull())) {
         const regions::Channel* ch = regions::channel(*region, freqKHz);
         if (!ch) return settingsError(err, 400, "this frequency is not a channel of the selected region");
         if (power > ch->maxDbm) return settingsError(err, 400, "power is above the limit of this channel");
@@ -2245,6 +2261,12 @@ void setup() {
         setNet(Net::Connecting);
     }
 
+    if (freqMovedFromKHz) {
+        Serial.printf("frequency %.3f MHz is not a channel of region %s, moved to %.3f\n",
+                      pager::freqMHz(freqMovedFromKHz), cfg.region.c_str(), pager::freqMHz(cfg.freqKHz));
+        setStatus("частота > %lu.%03lu", (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000));
+        statusUntil = millis() + 30000;
+    }
     Serial.printf("base %04X ready, %.3f MHz, mode %d, %d dBm\n", myId, pager::freqMHz(cfg.freqKHz), cfg.mode,
                   cfg.power);
     draw();

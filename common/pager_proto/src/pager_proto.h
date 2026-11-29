@@ -53,7 +53,9 @@ constexpr float kTcxoVoltage = 1.8f;   // both boards power the TCXO from DIO3
 // base listens continuously, and a short preamble cuts the pager's TX time
 // several times over.
 constexpr uint8_t kMinRxSymbols = 8;
-constexpr uint16_t kShortPreambleSymbols = 12;
+// 16 symbols: the base needs a few ms after its own TX to be listening again,
+// and 12 symbols at SF7 last only 12 ms.
+constexpr uint16_t kShortPreambleSymbols = 16;
 inline uint16_t modePreambleSymbols(int mode) {
     static const uint16_t ms[kModeCount] = {1000, 1000, 1500, 2000};
     float symbolMs = (float)(1 << modeSF(mode)) / kBandwidthKHz;
@@ -138,6 +140,12 @@ inline uint32_t airtimeMs(int mode, size_t len, uint16_t preambleSymbols) {
 // Airtime of an ACK (short preamble) plus a margin.
 inline uint32_t ackSlotMs(int mode) {
     return airtimeMs(mode, kHeaderLen + kBatteryLen + kMicLen, kShortPreambleSymbols) + 150;
+}
+
+// Airtime of a TIME answer (long preamble) plus a margin: bases answering one
+// TIMEREQ pick different slots of this length so they do not overlap.
+inline uint32_t timeSlotMs(int mode) {
+    return airtimeMs(mode, kHeaderLen + kTimePayloadLen + kMicLen, modePreambleSymbols(mode)) + 150;
 }
 
 constexpr size_t kKeyLen = 16;

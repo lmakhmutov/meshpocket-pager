@@ -729,9 +729,14 @@ void setup() {
         historyHead = 0;
         historyCount = 1;
         history[0].read = true;
-        snprintf(history[0].text, sizeof(history[0].text), "Ошибка радио: %d, перезапуск через 3 минуты", st);
+        snprintf(history[0].text, sizeof(history[0].text), "Ошибка радио: %d. Нажми reset", st);
         redraw(Refresh::Full);
-        while (true) delay(1000);  // the watchdog resets us and the radio gets another try
+        // Keep the error on screen. Feeding the watchdog here avoids a reboot
+        // loop that would redraw the e-ink every 3 minutes and drain the battery.
+        while (true) {
+            NRF_WDT->RR[0] = WDT_RR_RR_Reload;
+            delay(60000);
+        }
     }
     radio.setDio1Action(onRadioIrq);
 
