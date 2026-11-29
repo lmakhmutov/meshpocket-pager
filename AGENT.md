@@ -16,11 +16,15 @@ Rules for anyone (person or agent) changing the code here.
 - The pager runs on a battery. Any feature that wakes the CPU, the radio or the e-ink costs power; say how much when proposing it.
 - Frequency and TX power are user settings. The firmware enforces only hardware limits (863-870 MHz, -9..22 dBm); legality depends on the country.
 
+## Tests
+
+Host tests in `tests/` cover `pager_proto.h` (formats, codec, airtime), the pager settings parser (`meshpocket/src/config_text.cpp`) and the region tables. Run them on the builder with `cd tests && pio test` whenever those files change; add a test for any new pure function.
+
 ## Review
 
 Each change goes through, in order:
 
-1. a successful build of both firmwares;
+1. a successful build of both firmwares, and passing host tests when protocol or parser code changed;
 2. a pass over new and changed comments and docs, removing ones that only make sense with the conversation history;
 3. an independent correctness review of the diff, then fixes and a rebuild.
 

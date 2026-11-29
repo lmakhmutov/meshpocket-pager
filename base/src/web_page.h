@@ -27,7 +27,7 @@
     "function hdr(json){const h=json?{'Content-Type':'application/json'}:{};const t=tok();if(t)h['Authorization']='Bearer '+t;return h}" \
     "async function get(u){return (await fetch(u,{headers:hdr()})).json()}"                              \
     "async function post(u,b){const r=await fetch(u,{method:'POST',headers:hdr(true),body:JSON.stringify(b)});return [r,await r.json()]}" \
-    "function esc(s){const d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML.replace(/\"/g,'&quot;')}"
+    "function esc(s){const d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML.replace(/\"/g,'&quot;').replace(/'/g,'&#39;')}"
 
 const char kWebPage[] PROGMEM = R"HTML(<!doctype html>
 <html lang="ru"><head><meta charset="utf-8">
@@ -44,8 +44,16 @@ const char kWebPage[] PROGMEM = R"HTML(<!doctype html>
 <table><thead><tr><th>#</th><th>Кому</th><th>Текст</th><th>Статус</th></tr></thead><tbody id="log"></tbody></table>
 
 <h2>Пейджеры</h2>
-<table><thead><tr><th>Имя</th><th>ID</th><th>Сигнал</th><th>Батарея</th><th>Слышали</th><th></th></tr></thead><tbody id="pagers"></tbody></table>
+<table><thead><tr><th>Имя</th><th>ID</th><th>Связь</th><th>Батарея</th><th>Доставка</th><th>Слышали</th><th></th></tr></thead><tbody id="pagers"></tbody></table>
 <div id="perr" class="err"></div>
+<h2>Тест дальности</h2>
+<div class="box">
+<div class="row"><input id="rtto" list="pl" placeholder="Пейджер: имя или ID"><input id="rtn" type="number" min="1" max="50" value="20" title="сколько пингов">
+<input id="rti" type="number" min="2" max="60" value="5" title="интервал, с"></div>
+<div class="row"><button id="rtgo" type="button">Начать</button><button class="sec" id="rtstop" type="button">Стоп</button></div>
+<div id="rtst" class="note">Пинги по одному, без повторов: видно, сколько доходит и какой сигнал в обе стороны. Пейджер их не показывает.</div>
+<table id="rtt" hidden><thead><tr><th>#</th><th>Итог</th><th>База слышит</th><th>Пейджер слышит</th></tr></thead><tbody id="rtr"></tbody></table>
+</div>
 <div class="note">Новый пейджер добавляется на странице настроек: "Конфиг для пейджера". Имя ждёт, пока пейджер с этим конфигом не выйдет на связь.</div>
 <p><a href="/setup">Настройки базы</a> · <a href="/pager.uf2">Скачать прошивку пейджера</a></p>
 
@@ -70,26 +78,39 @@ async function refresh(){
   const e=s.sensor||{};
   const envText=e.temp_c!=null?`, ${e.type} ${e.temp_c} °C`+(e.humidity!=null?`, ${e.humidity} %`:"")+`, ${e.pressure_hpa} гПа`:"";
   if(!s.error){document.title=s.name;$("h").textContent=s.name}
-  $("st").textContent=s.error?s.error+" (токен задаётся в настройках)":`${s.id}, ${s.ip}, ${s.freq_mhz.toFixed(3)} МГц, режим ${s.mode_name}, ${s.power_dbm} дБм, WiFi ${s.wifi_rssi} dBm, в очереди ${s.queued}`+(s.time?`, ${s.time}`:"")+envText;
+  $("st").textContent=s.error?s.error+" (токен задаётся в настройках)":`${s.id}, ${s.ip}, ${s.freq_mhz.toFixed(3)} МГц, режим ${s.mode_name}, ${s.power_dbm} дБм, WiFi ${s.wifi_rssi} dBm, в очереди ${s.queued}`+(s.time?`, ${s.time}`:"")+envText+
+   `, эфир ${(s.airtime_hour_ms/1000).toFixed(1)} с за час`+(s.airtime_limit_ms?` из ${(s.airtime_limit_ms/1000).toFixed(0)}`:"");
   const m=await get("/api/messages");
   if(Array.isArray(m))$("log").innerHTML=m.map(x=>`<tr><td>${x.seq}</td><td>${x.to=="all"?"всем":who(x.to,x.to_name)}</td><td>${esc(x.text)}</td>`+
    `<td class="${x.state}">${names[x.state]||x.state}${x.from_pager?` (${who(x.from_pager,x.from_name)}, ${x.rssi} dBm)`:""}</td></tr>`).join("");
   const p=await get("/api/pagers");
   if(Array.isArray(p)){
+   // Buttons carry the pager in data attributes, read by one delegated
+   // handler: names arrive by radio and import, so never splice them into JS.
    $("pagers").innerHTML=p.map(x=>{
+    const ago=x.seen_s_ago!=null?x.seen_s_ago:x.last_seen?Date.now()/1000-x.last_seen:null;
     const seen=x.seen_s_ago!=null?Math.round(x.seen_s_ago/60)+" мин назад":x.last_seen?new Date(x.last_seen*1000).toLocaleString():x.id?"давно":"-";
-    const ref=esc(x.id||x.name);
+    const quiet=x.id&&(ago==null||ago>3*3600);  // nothing heard for 3 h
+    const link=x.rssi!=null?`${x.rssi} dBm`+(x.pager_rssi!=null?` / ${x.pager_rssi} dBm`:""):"-";
+    const deliv=x.msgs?`${x.acked}/${x.msgs}, ${x.avg_tries} попыт.`:"-";
+    const attrs=`data-ref="${esc(x.id||x.name)}" data-bound="${x.id?1:0}" data-name="${esc(x.name||"")}"`;
     return `<tr><td>${esc(x.name||"-")}${x.reported?`<br><span class="note">на пейджере: ${esc(x.reported)}</span>`:""}`+
      (x.outdated?`<br><span class="failed">нужно перевыпустить</span>`:"")+`</td>`+
-     `<td>${x.id||'<span class="note">ждёт подключения</span>'}</td><td>${x.rssi!=null?x.rssi+" dBm":"-"}</td>`+
+     `<td>${x.id||'<span class="note">ждёт подключения</span>'}</td><td title="база слышит пейджер / пейджер слышит базу">${link}</td>`+
      // Under ~3.5 V a Li-ion cell is nearly empty.
-     `<td${x.battery_mv&&x.battery_mv<3500?' class="failed"':""}>${x.battery_mv?(x.battery_mv/1000).toFixed(2)+" В"+(x.battery_mv<3500?" (разряжен)":""):"-"}</td><td>${seen}</td>`+
-     `<td><button class="sec" type="button" onclick="renamePager('${ref}',${!!x.id})">имя</button> `+
-     `<button class="sec" type="button" onclick="deletePager('${ref}',${!!x.id},'${esc(x.name||"")}')">удалить</button></td></tr>`}).join("");
+     `<td${x.battery_mv&&x.battery_mv<3500?' class="failed"':""}>${x.battery_mv?(x.battery_mv/1000).toFixed(2)+" В"+(x.battery_mv<3500?" (разряжен)":""):"-"}</td>`+
+     `<td>${deliv}</td><td${quiet?' class="failed"':""}>${seen}</td>`+
+     `<td><button class="sec" type="button" data-act="rename" ${attrs}>имя</button> `+
+     `<button class="sec" type="button" data-act="delete" ${attrs}>удалить</button></td></tr>`}).join("");
    $("pl").innerHTML=p.filter(x=>x.id).map(x=>`<option value="${esc(x.name||x.id)}">`).join("");
   }
  }catch(e){$("st").textContent="нет связи с базой"}
 }
+$("pagers").onclick=e=>{
+ const b=e.target.closest("button[data-act]");if(!b)return;
+ const bound=b.dataset.bound==="1";
+ if(b.dataset.act==="rename")renamePager(b.dataset.ref,bound);else deletePager(b.dataset.ref,bound,b.dataset.name);
+};
 async function pagerAction(b){
  $("perr").textContent="";
  const [r,j]=await post("/api/pagers",b);
@@ -107,6 +128,23 @@ function deletePager(ref,bound,name){
  if(typed.trim()!==need){$("perr").textContent="Подтверждение не совпало, пейджер не удалён";return}
  pagerAction(bound?{action:"delete",id:ref,confirm:typed.trim()}:{action:"delete",name:ref,confirm:typed.trim()});
 }
+let rtTimer=null;
+async function rtPoll(){
+ const s=await get("/api/rangetest");if(s.error)return;
+ if(s.sent){
+  $("rtt").hidden=false;
+  $("rtr").innerHTML=s.results.slice().reverse().map(x=>`<tr><td>${x.n}</td><td class="${x.state=="ok"?"read":x.state=="lost"?"failed":"sending"}">${{ok:"дошёл",lost:"потерян",waiting:"ждём"}[x.state]}</td>`+
+   `<td>${x.rssi!=null?x.rssi+" dBm, SNR "+x.snr:"-"}</td><td>${x.pager_rssi!=null?x.pager_rssi+" dBm, SNR "+x.pager_snr:"-"}</td></tr>`).join("");
+  $("rtst").textContent=`${s.running?"Идёт":"Готово"}: ${s.sent} из ${s.count}, дошло ${s.delivered_pct}%`;
+ }
+ clearTimeout(rtTimer);if(s.running)rtTimer=setTimeout(rtPoll,1500);
+}
+$("rtgo").onclick=async()=>{
+ const [r,j]=await post("/api/rangetest",{to:$("rtto").value.trim(),count:+$("rtn").value,interval:+$("rti").value});
+ if(!r.ok){$("rtst").textContent=j.error;return}rtPoll();
+};
+$("rtstop").onclick=async()=>{await post("/api/rangetest",{action:"stop"});rtPoll()};
+rtPoll();
 $("f").onsubmit=async e=>{
  e.preventDefault();$("err").textContent="";
  if(bytes()>200){$("err").textContent="Слишком длинно: больше 200 символов (эмодзи и редкие знаки считаются за несколько)";return}
@@ -148,7 +186,8 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 <select id="mode" data-help="Скорость против дальности (SF). Быстрый: короткие пакеты, ближняя связь. Максимальный: примерно вдвое дальше среднего, но пакет до 10 с в эфире и приём на пейджере тратит в ~4 раза больше. Общий для всех: после смены перевыпусти пейджеры."></select>
 <select id="cr" data-help="Избыточность для исправления ошибок. 4/5: самые короткие пакеты, 4/8: самые помехоустойчивые и на ~60% длиннее. Общий для всех: после смены перевыпусти пейджеры."><option value="5">Кодирование 4/5 (быстрее)</option><option value="6">Кодирование 4/6</option><option value="7">Кодирование 4/7</option><option value="8">Кодирование 4/8 (надёжнее)</option></select>
 <select id="wake" data-help="Как часто пейджер просыпается послушать эфир. Реже (4 с): пейджер тратит меньше батареи, но сообщение идёт на несколько секунд дольше и занимает эфир дольше. Авто: 1 с на быстрых режимах, 1.5-2 с на дальних. Общий для всех: после смены перевыпусти пейджеры."><option value="0">Пробуждение пейджера: авто</option><option value="1000">Пробуждение раз в 1 с (быстрее доставка)</option><option value="2000">Пробуждение раз в 2 с</option><option value="4000">Пробуждение раз в 4 с (экономнее батарея)</option></select>
-<input id="power" data-help="Мощность передатчика базы в дБм (14 дБм = 25 мВт). Больше: дальше, но выше расход и помехи соседям. Потолок зависит от канала и региона. Пейджер получает эту же мощность при выпуске." type="number" step="1" placeholder="Мощность, дБм">
+<input id="power" data-help="Мощность передатчика базы в дБм (14 дБм = 25 мВт). Больше: дальше, но выше расход и помехи соседям. Потолок зависит от канала и региона." type="number" step="1" placeholder="Мощность базы, дБм">
+<input id="ppower" data-help="Мощность передатчика пейджеров (их подтверждений). Вшивается при выпуске; каждый дБм сверху расходует батарею пейджера: 22 дБм тратят на передачу примерно в 2.5 раза больше, чем 14. Потолок зависит от канала." type="number" step="1" placeholder="Мощность пейджеров, дБм">
 <div id="chinfo" class="note"></div>
 <div class="note">Регион задаёт список каналов и потолок мощности на каждом; скан идёт по каналам региона.
 "Без ограничений": любая частота 863-870 МГц и до 22 дБм, за законность отвечаешь сам. Частота и режим должны
@@ -182,10 +221,19 @@ meshpocket-configured.uf2. Пейджер прошьётся, покажет "Н
 <div class="row"><input id="mhost" data-help="Адрес MQTT-брокера (например, Home Assistant или Mosquitto). Пусто: MQTT выключен." placeholder="Брокер (пусто: MQTT выключен)"><input id="mport" data-help="Порт брокера, обычно 1883." type="number" placeholder="Порт (1883)"></div>
 <div class="row"><input id="muser" data-help="Логин на брокере, если он требует авторизацию." placeholder="Логин (необязательно)"><input id="mpass" data-help="Пароль на брокере. Пустое поле оставляет сохранённый." type="password" placeholder="Пароль (пусто: оставить)"></div>
 <input id="mtopic" data-help="Начало всех топиков базы. Пусто: pager/<ID базы>. Отправка сообщений: <префикс>/send." placeholder="Префикс топиков (пусто: pager/<ID базы>)">
+<label class="note"><input id="mha" type="checkbox"> Автообнаружение в Home Assistant: батарея и сигнал пейджеров, датчик базы и отправка сообщений появятся в HA сами</label>
 <button id="msave" type="button">Сохранить MQTT</button>
 <div id="mmsg" class="err"></div>
 <div class="note">Отправка: публикуй в &lt;префикс&gt;/send JSON {"text":"...","to":"Маша"} или просто текст (всем).
 База публикует &lt;префикс&gt;/message (статусы сообщений), /status (online/offline), /info, /env, /pagers.</div>
+</div>
+
+<h2>Устройства I2C</h2>
+<div class="box">
+<div id="i2cdev" class="note">...</div>
+<table><thead><tr><th>Шина</th><th>Адрес</th><th>Что это</th></tr></thead><tbody id="i2cr"></tbody></table>
+<div class="note">Список собирается при включении базы; после подключения нового модуля перезагрузи базу.
+Схема подключения: docs/i2c-wiring.svg в исходниках проекта.</div>
 </div>
 
 <h2>Прошивки и резервная копия</h2>
@@ -205,6 +253,7 @@ meshpocket-configured.uf2. Пейджер прошьётся, покажет "Н
 <div class="box">
 <div class="row"><div id="btime" class="note" style="align-self:center">Время базы: ...</div>
 <button class="sec" id="tsync" type="button">Взять время с этого устройства</button></div>
+<select id="oledoff" data-help="Экран базы может выгореть, если месяцами показывает одно и то же. Здесь можно гасить его после простоя; любое событие или нажатие PRG включает снова."><option value="0">Экран базы: всегда включён</option><option value="10">гасить через 10 мин</option><option value="60">гасить через 1 ч</option></select>
 <input id="bname" data-help="Имя этой базы, чтобы различать несколько баз: в заголовке страницы, в API и MQTT." placeholder="Имя базы (видно в вебе и MQTT), например Кухня">
 <input id="host" data-help="Имя в сети: база будет доступна как http://<имя>.local/. Латиница, цифры и дефис." placeholder="Имя хоста (pager-base)">
 <select id="tz" data-help="Часовой пояс для часов на базе и на пейджерах.">
@@ -248,10 +297,11 @@ async function load(){
   $("ipbox").hidden=s.ip_mode!=="static";
   $("bname").value=s.base_name;
   $("mhost").value=s.mqtt_host;$("mport").value=s.mqtt_port;$("muser").value=s.mqtt_user;$("mtopic").value=s.mqtt_topic;
+  $("mha").checked=s.ha_discovery;$("oledoff").value=String(s.oled_off_min);
   regionsData=s.regions;
   $("region").innerHTML=s.regions.map(r=>`<option value="${r.id}">${esc(r.name)}</option>`).join("");
   $("region").value=s.region;fillChannels(s.freq);
-  $("power").value=s.power;powerInfo();
+  $("power").value=s.power;$("ppower").value=s.pager_power;powerInfo();
   $("key").value=s.key;$("host").value=s.hostname;
   $("mode").innerHTML=s.modes.map((m,i)=>`<option value="${i}">Режим ${i}: ${m.name} (SF${m.sf})</option>`).join("");
   $("mode").value=s.mode;$("cr").value=s.cr;$("wake").value=s.wake_ms;
@@ -293,12 +343,12 @@ $("rsave").onclick=async()=>{
   !confirm("Меняются общие настройки радио (частота, режим, кодирование, пробуждение или ключ). Пейджеры перестанут принимать сообщения, пока их не перевыпустишь в разделе \"Выпуск пейджера\". Сохранить?"))return;
  const custom=!curRegion().channels.length;
  const [r,j]=await post("/api/settings",{region:$("region").value,freq:custom?$("freq").value.trim():$("chan").value,
-  mode:+$("mode").value,cr:+$("cr").value,wake_ms:+$("wake").value,power:+$("power").value,key:$("key").value.trim()});
+  mode:+$("mode").value,cr:+$("cr").value,wake_ms:+$("wake").value,power:+$("power").value,pager_power:+$("ppower").value,key:$("key").value.trim()});
  if(r.ok){$("mode").innerHTML="";load()}  // reload the snapshot (and a generated key)
  msg("rmsg",r,j,"Сохранено. Перевыпусти прошивку пейджеров (раздел \"Выпуск пейджера\").");
 };
 $("bsave").onclick=async()=>{
- const b={base_name:$("bname").value.trim(),hostname:$("host").value.trim(),timezone:$("tz").value};
+ const b={base_name:$("bname").value.trim(),hostname:$("host").value.trim(),timezone:$("tz").value,oled_off_min:+$("oledoff").value};
  if($("newtok").value)b.api_token=$("newtok").value;
  const [r,j]=await post("/api/settings",b);
  if(r.ok&&b.api_token){try{localStorage.setItem("tok",b.api_token)}catch(e){};$("tok").value=b.api_token}
@@ -314,7 +364,7 @@ $("tsync").onclick=async()=>{
  msg("bmsg",r,j,"Время установлено. Пейджеры возьмут его при следующем запросе времени.");loadTime();
 };
 $("msave").onclick=async()=>{
- const b={mqtt_host:$("mhost").value.trim(),mqtt_port:+($("mport").value||1883),mqtt_user:$("muser").value.trim(),mqtt_topic:$("mtopic").value.trim()};
+ const b={mqtt_host:$("mhost").value.trim(),mqtt_port:+($("mport").value||1883),mqtt_user:$("muser").value.trim(),mqtt_topic:$("mtopic").value.trim(),ha_discovery:$("mha").checked};
  if($("mpass").value)b.mqtt_pass=$("mpass").value;
  const [r,j]=await post("/api/settings",b);msg("mmsg",r,j,"Сохранено, база переподключается к брокеру.");
 };
@@ -332,8 +382,14 @@ $("imp").onchange=async()=>{
  body.keep_identity=$("keepid").checked;
  const [r,j]=await post("/api/import",body);msg("xmsg",r,j,"Импортировано, база перезагружается.");
 };
+// Known I2C addresses on this base.
+const i2cNames={0x3C:"экран базы (OLED)",0x68:"часы DS3231",0x57:"память EEPROM на модуле часов",0x76:"датчик BME280/BMP280",0x77:"датчик BME280/BMP280"};
 async function loadFw(){
  const s=await get("/api/status");if(s.error)return;
+ const e=s.sensor||{},r=s.rtc||{};
+ $("i2cdev").textContent=(e.type&&e.type!=="none"?`Датчик: ${e.type} на шине ${e.bus}, адрес 0x${e.addr.toString(16)}`+(e.temp_c!=null?`, ${e.temp_c} °C`:""):"Датчик: не найден")+". "+
+  (r.present?`Часы: DS3231 на шине ${r.bus}`+(r.lost_power?", батарейка села: время берётся по NTP или с браузера и снова записывается в часы":", время идёт"):"Часы: не найдены")+".";
+ $("i2cr").innerHTML=(s.i2c||[]).map(x=>`<tr><td>${esc(x.bus)}</td><td>0x${x.addr.toString(16).padStart(2,"0")}</td><td>${i2cNames[x.addr]||"неизвестное устройство"}</td></tr>`).join("")||'<tr><td colspan="3">ничего не ответило</td></tr>';
  $("fwinfo").textContent=`Прошивка базы собрана ${s.firmware_built}. Прошивка пейджера: ${s.pager_firmware_bytes?Math.round(s.pager_firmware_bytes/1024)+" КБ":"не встроена"}.`+
   (s.mqtt_connected?" MQTT подключён.":"");
 }
@@ -368,11 +424,10 @@ function powerInfo(){
  const r=curRegion();
  const c=r.channels.find(c=>c.freq===$("chan").value);
  const max=c?c.max_dbm:22;
- $("power").min=-9;$("power").max=max;
- if(+$("power").value>max)$("power").value=max;
+ for(const id of ["power","ppower"]){$(id).min=-9;$(id).max=max;if(+$(id).value>max)$(id).value=max}
  let t=c?`Канал ${c.freq} МГц: мощность до ${c.max_dbm} дБм`+(c.duty_pct?`, не больше ${c.duty_pct}% времени в эфире`:"")+".":"Мощность от -9 до 22 дБм.";
  // With ~1-2 s preambles one message is 1-12 s on air; 0.1 % is 3.6 s an hour.
- if(c&&c.duty_pct&&c.duty_pct<10)t+=` Внимание: с длинной преамбулой пейджера на ${c.duty_pct}% помещается лишь несколько сообщений в час`+(+$("mode").value>=2?", на дальних режимах почти ни одного":"")+". Для активной работы лучше 869.525 МГц (10%).";
+ if(c&&c.duty_pct&&c.duty_pct<10)t+=` Внимание: с длинной преамбулой пейджера на ${c.duty_pct}% помещается лишь несколько сообщений в час`+(+$("mode").value>=2?", на дальних режимах почти ни одного":"")+"."+(r.channels.some(x=>x.duty_pct>=10||!x.duty_pct)?" Для активной работы выбери канал с бо́льшим лимитом"+(r.channels.some(x=>x.freq==="869.525")?" (869.525 МГц, 10%)":"")+".":"");
  $("chinfo").textContent=t;
 }
 $("region").onchange=()=>fillChannels("");

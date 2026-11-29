@@ -13,12 +13,15 @@ Short orientation for a new working session on this project.
 |---|---|
 | `common/pager_proto/src/pager_proto.h` | Packet format, encryption, frequency/mode/power helpers, shared by both firmwares |
 | `meshpocket/src/main.cpp` | Pager: radio duty-cycle RX, e-ink UI, button, clock, history |
-| `meshpocket/src/config.*` | Pager settings: parsing the settings text the base bakes into the UF2, storage in internal flash |
+| `meshpocket/src/config_text.cpp` | Pager settings text: parse and format (no Arduino, host-tested) |
+| `meshpocket/src/config.*` | Pager settings storage in internal flash and the baked-in UF2 settings page |
 | `meshpocket/scripts/`, `base/scripts/` | Build steps: pager UF2, embedding it in the base, merged base image |
 | `meshpocket/variants/`, `meshpocket/boards/` | MeshPocket board definition for the Adafruit nRF52 core |
 | `base/src/main.cpp` | Base: WiFi/AP, HTTP API, LoRa TX with retries, sensors, RTC, OLED |
 | `base/src/web_page.h` | Web pages `/` and `/setup` |
-| `docs/bme280-wiring.svg` | Wiring of BME280/BMP280/DS3231 to the base |
+| `tests/` | Host tests (PlatformIO native): protocol, codec, settings parser, regions |
+| `docs/measurement.md` | Plan for the first power and range measurement on hardware |
+| `docs/i2c-wiring.svg` | Wiring of all I2C devices (BME280/BMP280, DS3231) to the base |
 | `out/` | Built images, not in git |
 
 ## Hardware

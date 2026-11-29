@@ -2,7 +2,11 @@
 // Both sides must use identical values here, otherwise packets are invisible.
 #pragma once
 
+// PAGER_PROTO_NATIVE builds the pure parts (formats, codec, airtime) for host
+// tests without RadioLib.
+#ifndef PAGER_PROTO_NATIVE
 #include <RadioLib.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -87,6 +91,7 @@ inline uint16_t preambleSymbols(const Modem& m) {
 }
 
 // Sets frequency, SF, preamble and TX power. The radio must be in standby.
+#ifndef PAGER_PROTO_NATIVE
 inline int16_t configureRadio(SX1262& radio, uint32_t freqKHz, const Modem& m, int powerDbm) {
     int16_t st = radio.setFrequency(freqMHz(freqKHz));
     if (st == RADIOLIB_ERR_NONE) st = radio.setSpreadingFactor(modeSF(m.mode));  // LDRO follows automatically
@@ -98,6 +103,7 @@ inline int16_t configureRadio(SX1262& radio, uint32_t freqKHz, const Modem& m, i
     if (st == RADIOLIB_ERR_NONE) st = radio.setCurrentLimit(140);
     return st;
 }
+#endif
 
 // "869.525" -> 869525. Up to three decimals; false on anything else.
 inline bool parseFreqMHz(const char* s, uint32_t& khz) {
@@ -123,17 +129,26 @@ constexpr uint32_t kBroadcastAckSlots = 4;
 
 enum class Type : uint8_t {
     Msg = 1,      // base -> pager, payload is UTF-8 text
-    Ack = 2,      // pager -> base, "delivered", seq is the acked message; payload uint16 battery mV
+    Ack = 2,      // pager -> base, "delivered", seq is the acked message; payload:
+                  // uint16 battery mV, int8 RSSI and int8 SNR*4 of the packet acked
     Read = 3,     // pager -> base, "read" (button pressed), seq is the message; payload as Ack
     Time = 4,     // base -> pager: uint32 unix UTC, int16 UTC offset (min), uint16 ms
     TimeReq = 5,  // pager -> broadcast, payload: uint16 battery mV, then the pager's name
-    Env = 6,      // base -> broadcast, not ACKed: int16 temp (0.1 C), uint16 humidity
-                  // (0.1 %, kNoHumidity if absent), uint16 pressure (0.1 hPa)
+    Beacon = 6,   // base -> broadcast every 30 min, not ACKed: a TIME payload (zeros if the
+                  // base has no time), then uint8 flags, int16 temp (0.1 C), uint16
+                  // humidity (0.1 %, kNoHumidity if absent), uint16 pressure (0.1 hPa)
+    Ping = 7,     // base -> pager, range test: answered with Pong, never shown
+    Pong = 8,     // pager -> base, answer to Ping; payload as Ack. Its own type, so
+                  // a late answer can never be taken for a message's ACK
 };
+
+constexpr uint8_t kBeaconHasTime = 0x01;
+constexpr uint8_t kBeaconHasEnv = 0x02;
 
 constexpr size_t kTimePayloadLen = 8;
 constexpr size_t kBatteryLen = 2;
-constexpr size_t kEnvPayloadLen = 6;
+constexpr size_t kAckPayloadLen = kBatteryLen + 2;  // + RSSI, SNR*4
+constexpr size_t kBeaconPayloadLen = kTimePayloadLen + 1 + 6;
 constexpr uint16_t kNoHumidity = 0xFFFF;
 constexpr size_t kMaxName = 16;  // bytes of UTF-8
 
@@ -164,7 +179,7 @@ inline uint32_t airtimeMs(const Modem& m, size_t len, uint16_t preamble) {
 
 // Airtime of an ACK (short preamble) plus a margin.
 inline uint32_t ackSlotMs(const Modem& m) {
-    return airtimeMs(m, kHeaderLen + kBatteryLen + kMicLen, kShortPreambleSymbols) + 150;
+    return airtimeMs(m, kHeaderLen + kAckPayloadLen + kMicLen, kShortPreambleSymbols) + 150;
 }
 
 // Airtime of a TIME answer (long preamble) plus a margin: bases answering one
@@ -251,6 +266,7 @@ inline void formatKey(const uint8_t key[kKeyLen], char out[2 * kKeyLen + 1]) {
     out[2 * kKeyLen] = 0;
 }
 
+#ifndef PAGER_PROTO_NATIVE
 // Encrypts and authenticates packets with one network key. Separate keys
 // for CTR and CMAC are derived from it.
 class Cipher {
@@ -329,11 +345,12 @@ class Cipher {
     RadioLibSoftwareAES128 enc_, mac_;
     uint8_t encKey_[kKeyLen], macKey_[kKeyLen];
 };
+#endif
 
-// Text on air: ASCII as is, Russian letters one byte each in the CP1251
-// layout (А-я = 0xC0-0xFF, Ё = 0xA8, ё = 0xB8), any other character as
-// kTextEscape followed by its UTF-8 bytes. Russian text takes half the
-// airtime of UTF-8.
+// Text on air: ASCII as is, Russian letters and common typography
+// (« » — – № … ° quotes) one byte each in the CP1251 layout, any other
+// character as kTextEscape followed by its UTF-8 bytes. Russian text takes
+// half the airtime of UTF-8.
 constexpr uint8_t kTextEscape = 0x80;
 constexpr size_t kMaxTextUtf8 = 2 * kMaxPayload;  // decoded size of a full payload
 
@@ -345,26 +362,69 @@ inline size_t utf8SeqLen(uint8_t lead) {
     return 1;  // stray continuation byte: pass it through alone
 }
 
+// One-byte codes beyond the Russian letters, at their CP1251 positions.
+struct ExtraChar {
+    uint8_t code;
+    uint16_t cp;
+};
+constexpr ExtraChar kExtraChars[] = {
+    {0x85, 0x2026}, {0x88, 0x20AC}, {0x91, 0x2018}, {0x92, 0x2019}, {0x93, 0x201C}, {0x94, 0x201D},
+    {0x95, 0x2022}, {0x96, 0x2013}, {0x97, 0x2014}, {0xAB, 0x00AB}, {0xB0, 0x00B0}, {0xB9, 0x2116},
+    {0xBB, 0x00BB}, {0xA8, 0x0401}, {0xB8, 0x0451},
+};
+
+// One byte for a code point, or -1 if it needs an escape.
+inline int oneByteCode(uint32_t cp) {
+    if (cp < 0x80) return cp;
+    if (cp >= 0x410 && cp <= 0x44F) return 0xC0 + (cp - 0x410);
+    for (const ExtraChar& e : kExtraChars) {
+        if (e.cp == cp) return e.code;
+    }
+    return -1;
+}
+
+// Code point for a one-byte code >= 0x81, or 0 if unassigned.
+inline uint32_t codePointOf(uint8_t code) {
+    if (code >= 0xC0) return 0x410 + (code - 0xC0);
+    for (const ExtraChar& e : kExtraChars) {
+        if (e.code == code) return e.cp;
+    }
+    return 0;
+}
+
+inline uint32_t utf8Decode(const uint8_t* s, size_t len) {
+    if (len == 2) return ((s[0] & 0x1F) << 6) | (s[1] & 0x3F);
+    if (len == 3) return ((s[0] & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+    return 0x110000;  // 4-byte and malformed: never one-byte
+}
+
+inline size_t utf8Encode(uint32_t cp, uint8_t* out) {
+    if (cp < 0x80) {
+        out[0] = cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = 0xC0 | (cp >> 6);
+        out[1] = 0x80 | (cp & 0x3F);
+        return 2;
+    }
+    out[0] = 0xE0 | (cp >> 12);
+    out[1] = 0x80 | ((cp >> 6) & 0x3F);
+    out[2] = 0x80 | (cp & 0x3F);
+    return 3;
+}
+
 // Encodes as much of utf8 as fits in cap bytes without splitting a
 // character. Returns the encoded length; *consumed gets the UTF-8 bytes used.
 inline size_t encodeText(const char* utf8, uint8_t* out, size_t cap, size_t* consumed = nullptr) {
     const uint8_t* s = (const uint8_t*)utf8;
     size_t i = 0, o = 0;
     while (s[i]) {
-        uint8_t c = s[i];
-        size_t len = utf8SeqLen(c);
+        size_t len = utf8SeqLen(s[i]);
         for (size_t k = 1; k < len; k++) {
             if (!s[i + k]) len = k;  // truncated sequence at the end
         }
-        int code = -1;
-        if (c < 0x80) {
-            code = c;
-        } else if (len == 2 && (c == 0xD0 || c == 0xD1)) {
-            uint32_t cp = ((c & 0x1F) << 6) | (s[i + 1] & 0x3F);
-            if (cp >= 0x410 && cp <= 0x44F) code = 0xC0 + (cp - 0x410);
-            if (cp == 0x401) code = 0xA8;
-            if (cp == 0x451) code = 0xB8;
-        }
+        int code = len == 1 ? (s[i] < 0x80 ? s[i] : -1) : oneByteCode(utf8Decode(s + i, len));
         size_t need = code >= 0 ? 1 : 1 + len;
         if (o + need > cap) break;
         if (code >= 0) {
@@ -401,10 +461,8 @@ inline size_t decodeText(const uint8_t* in, size_t len, char* out, size_t cap) {
             n = want < avail ? want : avail;
             memcpy(ch, in + i + 1, n);
             i += n;
-        } else if (b == 0xA8 || b == 0xB8 || b >= 0xC0) {
-            uint32_t cp = b == 0xA8 ? 0x401 : b == 0xB8 ? 0x451 : 0x410 + (b - 0xC0);
-            ch[n++] = 0xC0 | (cp >> 6);
-            ch[n++] = 0x80 | (cp & 0x3F);
+        } else if (uint32_t cp = codePointOf(b)) {
+            n = utf8Encode(cp, ch);
         } else {
             ch[n++] = '?';
         }

@@ -3,7 +3,8 @@
 // delivery and sends "read" from the button.
 //
 // Button: short press marks the shown message read, then pages through it
-// and through older messages. Hold (0.8 s) jumps back to the newest.
+// and through older messages. Hold (0.8 s) jumps back to the newest. A long
+// hold (3 s) opens a diagnostics screen.
 //
 // Settings (name, frequency, mode, power, key) are baked into the UF2 by the
 // base (pager_proto.h, kProvisionAddr) and applied at the first boot.
@@ -41,6 +42,10 @@ constexpr uint32_t kSplashMs = 2000;  // boot screen time after its refresh ends
 
 constexpr uint32_t kDebounceMs = 30;
 constexpr uint32_t kHoldMs = 800;
+constexpr uint32_t kDiagHoldMs = 3000;
+constexpr uint32_t kDiagTimeoutMs = 30000;
+constexpr uint32_t kLowBatteryMv = 3300;      // below: "ЗАРЯДИТЕ", no clock redraws
+constexpr uint32_t kNoLinkMs = 75 * 60000UL;  // 2.5 beacon intervals without a base
 constexpr uint32_t kHomeAfterMs = 20000;   // browsing returns to the newest message
 constexpr uint32_t kBlinkEveryMs = 20000;  // LED flash while something is unread
 constexpr uint32_t kBlinkOnMs = 20;
@@ -48,10 +53,16 @@ constexpr uint32_t kBlinkOnMs = 20;
 // If the radio sees a preamble but the header fails, it can stay in RX with
 // no IRQ. Re-arming on a timer bounds that.
 constexpr uint32_t kRxWatchdogMs = 5 * 60 * 1000;
-constexpr uint32_t kIdleWakeMs = 60000;                  // upper bound on any sleep
+// Upper bound on any sleep, under the 180 s watchdog.
+constexpr uint32_t kIdleWakeMs = 150000;
 constexpr uint32_t kTimeRetryMinMs = 10 * 60 * 1000;     // first retry when nobody answers
 constexpr uint32_t kTimeRetryMaxMs = 6 * 3600 * 1000UL;  // backoff cap
-constexpr uint32_t kTimeResyncMs = 12 * 3600 * 1000UL;   // RTC drift is ~2 s/day
+// Base beacons carry the time every 30 min; TIMEREQ is the fallback when no
+// beacon has set the clock for this long.
+constexpr uint32_t kTimeResyncMs = 24 * 3600 * 1000UL;
+// A beacon may move a running clock by at most this much, so a recorded
+// beacon replayed later cannot set it back.
+constexpr int32_t kBeaconMaxStepS = 120;
 
 SemaphoreHandle_t wakeSem;
 volatile bool radioIrq = false;
@@ -62,8 +73,21 @@ volatile bool btnDown = false;
 volatile uint32_t btnDownTick = 0;
 volatile uint8_t pendingShort = 0;
 volatile uint8_t pendingHold = 0;
+volatile uint8_t pendingDiag = 0;
 
 uint16_t myId;
+uint32_t resetReason = 0;  // NRF_POWER->RESETREAS at boot, for the diagnostics screen
+
+// What the pager knows about its link to the bases.
+uint16_t homeBase = 0;         // base whose messages and TIME we take; its beacons set env
+bool baseHeard = false;
+uint32_t lastBaseHeardTick = 0;
+int16_t lastRssi = 0;
+float lastSnr = 0;
+uint32_t lastBatteryMv = 0;
+bool diagView = false;
+uint32_t diagShownMs = 0;
+bool drawnNoLink = false;
 Config cfg;
 pager::Cipher cipher;
 // Presses that began before this tick are dropped (they started while a new
@@ -214,7 +238,9 @@ void onButtonIrq() {
         uint32_t ms = (uint64_t)(t - btnDownTick) * 1000 / configTICK_RATE_HZ;
         if (ms < kDebounceMs) return;  // contact bounce
         if ((int32_t)(btnDownTick - ignorePressesBefore) < 0) return;
-        if (ms >= kHoldMs) {
+        if (ms >= kDiagHoldMs) {
+            pendingDiag++;
+        } else if (ms >= kHoldMs) {
             pendingHold++;
         } else {
             pendingShort++;
@@ -223,11 +249,12 @@ void onButtonIrq() {
     }
 }
 
-void takeButtonEvents(uint8_t& shorts, uint8_t& holds) {
+void takeButtonEvents(uint8_t& shorts, uint8_t& holds, uint8_t& diags) {
     noInterrupts();
     shorts = pendingShort;
     holds = pendingHold;
-    pendingShort = pendingHold = 0;
+    diags = pendingDiag;
+    pendingShort = pendingHold = pendingDiag = 0;
     interrupts();
 }
 
@@ -258,10 +285,16 @@ uint32_t batteryMillivolts() {
 
 void listen() {
     lastListen = millis();
-    int16_t st = radio.startReceiveDutyCycleAuto(pager::preambleSymbols(cfg.modem), pager::kMinRxSymbols);
+    // Header and CRC errors also raise DIO1, so a garbled packet wakes us to
+    // re-arm instead of leaving the radio in continuous RX until the watchdog.
+    constexpr RadioLibIrqFlags_t kMask =
+        (1UL << RADIOLIB_IRQ_RX_DONE) | (1UL << RADIOLIB_IRQ_HEADER_ERR) | (1UL << RADIOLIB_IRQ_CRC_ERR);
+    int16_t st = radio.startReceiveDutyCycleAuto(pager::preambleSymbols(cfg.modem), pager::kMinRxSymbols,
+                                                 RADIOLIB_IRQ_RX_DEFAULT_FLAGS, kMask);
     if (st != RADIOLIB_ERR_NONE) {
         radio.standby();  // one retry from a known state
-        st = radio.startReceiveDutyCycleAuto(pager::preambleSymbols(cfg.modem), pager::kMinRxSymbols);
+        st = radio.startReceiveDutyCycleAuto(pager::preambleSymbols(cfg.modem), pager::kMinRxSymbols,
+                                             RADIOLIB_IRQ_RX_DEFAULT_FLAGS, kMask);
     }
     if (st != RADIOLIB_ERR_NONE) {
         Serial.printf("rx duty cycle failed: %d\n", st);
@@ -272,15 +305,16 @@ void listen() {
 // Every pager packet goes to a base, which listens continuously, so it uses
 // the short preamble, and starts with our battery voltage. extra follows it.
 // Leaves the radio in standby; the caller re-arms RX with listen().
-void send(pager::Type type, uint16_t dst, uint16_t seq, const char* extra = "") {
+void send(pager::Type type, uint16_t dst, uint16_t seq, const uint8_t* extra, size_t extraLen) {
     pager::Packet pkt{};
     pkt.type = type;
     pkt.dst = dst;
     pkt.src = myId;
     pkt.seq = seq;
     pkt.nonce = hwRandom();
-    pager::put16(pkt.payload, (uint16_t)batteryMillivolts());
-    size_t extraLen = min(strlen(extra), pager::kMaxPayload - pager::kBatteryLen);
+    lastBatteryMv = batteryMillivolts();
+    pager::put16(pkt.payload, (uint16_t)lastBatteryMv);
+    extraLen = min(extraLen, pager::kMaxPayload - pager::kBatteryLen);
     memcpy(pkt.payload + pager::kBatteryLen, extra, extraLen);
     pkt.len = pager::kBatteryLen + extraLen;
     uint8_t buf[pager::kMaxPacket];
@@ -291,6 +325,14 @@ void send(pager::Type type, uint16_t dst, uint16_t seq, const char* extra = "") 
     radio.setPreambleLength(pager::preambleSymbols(cfg.modem));
     radio.setDio1Action(onRadioIrq);
     if (st != RADIOLIB_ERR_NONE) Serial.printf("tx failed: %d\n", st);
+}
+
+// ACK/READ: battery (added by send), then RSSI and SNR*4 of the packet acked,
+// so the base sees the link quality in both directions.
+void sendAck(pager::Type type, uint16_t dst, uint16_t seq, int16_t rssi, float snr) {
+    uint8_t extra[2] = {(uint8_t)(int8_t)constrain(rssi, -128, 127),
+                        (uint8_t)(int8_t)constrain((int)lroundf(snr * 4), -128, 127)};
+    send(type, dst, seq, extra, sizeof(extra));
 }
 
 // Word wrap for UTF-8 text. Breaks on spaces and '\n'. Draws lines
@@ -385,6 +427,57 @@ void drawFooter(const Message& m, int pages) {
     text.print(right);
 }
 
+bool noLink() {
+    uint32_t sinceMs = baseHeard ? (uint64_t)(xTaskGetTickCount() - lastBaseHeardTick) * 1000 / configTICK_RATE_HZ
+                                 : millis();
+    return sinceMs > kNoLinkMs;
+}
+
+bool lowBattery() { return lastBatteryMv && lastBatteryMv < kLowBatteryMv; }
+
+const char* resetReasonText() {
+    if (resetReason & POWER_RESETREAS_DOG_Msk) return "watchdog";
+    if (resetReason & POWER_RESETREAS_LOCKUP_Msk) return "lockup";
+    if (resetReason & POWER_RESETREAS_SREQ_Msk) return "soft";
+    if (resetReason & POWER_RESETREAS_RESETPIN_Msk) return "reset";
+    return "питание";
+}
+
+// Diagnostics body: what a range test or a support call needs.
+void drawDiagnostics() {
+    char line[80];
+    int y = 30;
+    auto row = [&](const char* t) {
+        text.setCursor(2, y);
+        text.print(t);
+        y += 13;
+    };
+    text.setFont(u8g2_font_6x13_t_cyrillic);
+    snprintf(line, sizeof(line), "ID %04X  база %04X", myId, homeBase);
+    row(line);
+    snprintf(line, sizeof(line), "%lu.%03lu МГц SF%d 4/%d, пробужд. %u мс, %d дБм",
+             (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000), pager::modeSF(cfg.modem.mode),
+             cfg.modem.cr, pager::wakeMs(cfg.modem), cfg.power);
+    row(line);
+    if (baseHeard) {
+        uint32_t ago = (uint64_t)(xTaskGetTickCount() - lastBaseHeardTick) / configTICK_RATE_HZ / 60;
+        snprintf(line, sizeof(line), "RSSI %d dBm, SNR %.1f dB, %lu мин назад", lastRssi, lastSnr, (unsigned long)ago);
+    } else {
+        snprintf(line, sizeof(line), "базу ещё не слышал");
+    }
+    row(line);
+    snprintf(line, sizeof(line), "батарея %lu.%02lu В, USB %s, часы %s", (unsigned long)(lastBatteryMv / 1000),
+             (unsigned long)(lastBatteryMv % 1000 / 10), usbPower() ? "да" : "нет", clk.valid ? "есть" : "нет");
+    row(line);
+    uint32_t up = millis() / 60000;
+    snprintf(line, sizeof(line), "работает %lu ч %lu мин, сброс: %s", (unsigned long)(up / 60), (unsigned long)(up % 60),
+             resetReasonText());
+    row(line);
+    row("сборка " __DATE__);
+    text.setCursor(2, display.height() - 3);
+    text.print("нажми: назад");
+}
+
 enum class Refresh { Auto, NoFull, Full, HeaderOnly };
 
 // Auto: partial, or full once kFastRefreshesPerFull partials piled up.
@@ -403,6 +496,7 @@ void redraw(Refresh mode = Refresh::Auto) {
     }
 
     uint32_t mv = batteryMillivolts();
+    lastBatteryMv = mv;
     char clock[8];
     drawnMinute = currentMinute();
     formatMinute(clock, sizeof(clock), drawnMinute);
@@ -425,9 +519,16 @@ void redraw(Refresh mode = Refresh::Auto) {
         }
     }
 
-    char left[64], right[32];
-    snprintf(right, sizeof(right), "%s%lu.%02luV", m && !m->read ? "НОВОЕ  " : "", mv / 1000,
-             (mv % 1000) / 10);
+    char left[64], right[64];
+    char volts[24];  // "ЗАРЯДИТЕ" is 16 bytes of UTF-8
+    if (lowBattery()) {
+        snprintf(volts, sizeof(volts), "ЗАРЯДИТЕ");
+    } else {
+        snprintf(volts, sizeof(volts), "%lu.%02luV", mv / 1000, (mv % 1000) / 10);
+    }
+    drawnNoLink = noLink();
+    snprintf(right, sizeof(right), "%s%s%s", drawnNoLink ? "нет связи  " : "", m && !m->read ? "НОВОЕ  " : "",
+             volts);
     drawnUsb = usbPower();
     char id[8];
     snprintf(id, sizeof(id), "%04X", myId);
@@ -435,9 +536,11 @@ void redraw(Refresh mode = Refresh::Auto) {
     // A long name plus the sensor reading may not fit beside the right side;
     // the name goes first.
     text.setFont(u8g2_font_6x13_t_cyrillic);
-    if (text.getUTF8Width(left) + text.getUTF8Width(right) + (drawnUsb ? 11 : 0) + 10 > display.width()) {
-        snprintf(left, sizeof(left), "%s%s%s", clock, envStr[0] ? "  " : "", envStr);
-    }
+    auto fits = [&]() {
+        return text.getUTF8Width(left) + text.getUTF8Width(right) + (drawnUsb ? 11 : 0) + 10 <= display.width();
+    };
+    if (!fits()) snprintf(left, sizeof(left), "%s%s%s", clock, envStr[0] ? "  " : "", envStr);
+    if (!fits()) snprintf(left, sizeof(left), "%s", clock);
 
     display.firstPage();
     do {
@@ -448,7 +551,9 @@ void redraw(Refresh mode = Refresh::Auto) {
         if (mode == Refresh::HeaderOnly) continue;
 
         text.setFont(u8g2_font_10x20_t_cyrillic);
-        if (m) {
+        if (diagView) {
+            drawDiagnostics();
+        } else if (m) {
             drawWrapped(m->text, 2, 34, display.width() - 4, viewPage * kBodyLines, kBodyLines, true);
             drawFooter(*m, pages);
         } else {
@@ -527,18 +632,34 @@ bool handlePacket() {
     if (!cipher.open(buf, n, pkt) || !pager::isForMe(pkt, myId)) return false;
     bool armed = false;
 
+    // Anything that opens with the network key and is meant for us came
+    // from a base (pagers only talk to bases).
+    int16_t rssi = radio.getRSSI();
+    float snr = radio.getSNR();
+    baseHeard = true;
+    lastBaseHeardTick = radioIrqTick;
+    lastRssi = rssi;
+    lastSnr = snr;
+
     switch (pkt.type) {
+        case pager::Type::Ping:
+            // Range test: answer with the link quality, show nothing.
+            if (pkt.dst != myId) break;
+            sendAck(pager::Type::Pong, pkt.src, pkt.seq, rssi, snr);
+            listen();
+            armed = true;
+            break;
         case pager::Type::Msg: {
+            homeBase = pkt.src;
             // A duplicate means our ACK was lost and the base resent: ACK again,
             // leave the screen alone. ACK goes before the redraw because a full
             // e-ink refresh takes a couple of seconds and the base is waiting.
             bool duplicate = seenNonce(pkt.nonce) || inHistory(pkt.src, pkt.seq);
-            int16_t rssi = radio.getRSSI();
             if (pkt.dst == pager::kBroadcast) {
                 // Every pager ACKs a broadcast; random slots keep the ACKs apart.
                 delay(random(pager::kBroadcastAckSlots) * pager::ackSlotMs(cfg.modem));
             }
-            send(pager::Type::Ack, pkt.src, pkt.seq);
+            sendAck(pager::Type::Ack, pkt.src, pkt.seq, rssi, snr);
             // Listen through the e-ink refresh (2-3 s) instead of being deaf.
             // A packet that lands meanwhile waits in the FIFO (see loop()).
             listen();
@@ -561,17 +682,43 @@ bool handlePacket() {
             }
             break;
         }
-        case pager::Type::Env:
-            if (pkt.len < pager::kEnvPayloadLen) break;
-            envData.temp10 = (int16_t)pager::get16(pkt.payload);
-            envData.hum10 = pager::get16(pkt.payload + 2);
-            envData.tick = xTaskGetTickCount();
-            envData.valid = true;
-            envDirty = true;
+        case pager::Type::Beacon: {
+            if (pkt.len < pager::kBeaconPayloadLen) break;
+            uint8_t flags = pkt.payload[pager::kTimePayloadLen];
+            if (flags & pager::kBeaconHasTime) {
+                uint32_t unix = pager::get32(pkt.payload);
+                uint16_t ms = pager::get16(pkt.payload + 6);
+                // A beacon only fine-tunes a running clock. With no clock, or a
+                // larger disagreement, ask for TIME (window-checked) instead,
+                // so a replayed or wrong beacon cannot set the time.
+                int32_t step = clk.valid ? (int32_t)(unix - (clk.unixAtSync + msSinceSync() / 1000)) : 0;
+                bool small = clk.valid && step > -kBeaconMaxStepS && step < kBeaconMaxStepS;
+                if (!small && millis() - lastTimeRequestMs > kTimeRetryMinMs) nextTimeRequest = millis();
+                if (small) {
+                    clk.unixAtSync = unix;
+                    clk.offsetMin = (int16_t)pager::get16(pkt.payload + 4);
+                    clk.tickAtSync = radioIrqTick - (uint32_t)ms * configTICK_RATE_HZ / 1000;
+                    clk.valid = true;
+                    nextTimeRequest = millis() + kTimeResyncMs;
+                    timeRetryMs = kTimeRetryMinMs;
+                }
+            }
+            // Sensor values from our own base only: with two bases they would
+            // otherwise alternate.
+            if ((flags & pager::kBeaconHasEnv) && (!homeBase || pkt.src == homeBase)) {
+                const uint8_t* e = pkt.payload + pager::kTimePayloadLen + 1;
+                envData.temp10 = (int16_t)pager::get16(e);
+                envData.hum10 = pager::get16(e + 2);
+                envData.tick = xTaskGetTickCount();
+                envData.valid = true;
+                envDirty = true;
+            }
             break;
+        }
         case pager::Type::Time: {
             if (pkt.len < pager::kTimePayloadLen) break;
             if (millis() - lastTimeRequestMs > kTimeAnswerWindowMs) break;
+            if (!homeBase) homeBase = pkt.src;
             // The base stamps the time for the end of its transmission, with
             // milliseconds; back-date the sync point by those.
             uint16_t ms = pager::get16(pkt.payload + 6);
@@ -606,7 +753,7 @@ void addLocalMessage(const char* textUtf8) {
 // Leaves the radio in standby, like send(). Carries our name so bases can
 // show it.
 void requestTime() {
-    send(pager::Type::TimeReq, pager::kBroadcast, 0, cfg.name);
+    send(pager::Type::TimeReq, pager::kBroadcast, 0, (const uint8_t*)cfg.name, strlen(cfg.name));
     lastTimeRequestMs = millis();
     // Back off while no base answers, so a base without WiFi does not cost
     // a transmission every 10 minutes.
@@ -633,7 +780,7 @@ bool handleButton(uint8_t shorts, uint8_t holds) {
             m->read = true;
             // NOTE: READ is sent once without confirmation; if it collides,
             // the base never shows "read".
-            send(pager::Type::Read, m->from, m->seq);
+            sendAck(pager::Type::Read, m->from, m->seq, m->rssi, 0);
             sent = true;
             changed = true;
         } else if (viewPage + 1 < pageCount(*m)) {
@@ -656,16 +803,23 @@ void blinkIfUnread() {
     digitalWrite(PIN_LED1, !LED_STATE_ON);
 }
 
-// Sleep until the earliest of: next minute boundary (clock tick), return to
-// the newest message, next LED blink. Capped at kIdleWakeMs.
+// Sleep until the earliest of: next clock step (kClockTickMin), return to
+// the newest message, end of the diagnostics screen, next LED blink.
+// Capped at kIdleWakeMs.
 
 uint32_t sleepMs() {
     uint32_t ms = kIdleWakeMs;
     if (clk.valid) {
-        uint32_t intoMinute = ((clk.unixAtSync % 60) * 1000 + msSinceSync()) % 60000;
-        ms = min(ms, 60000 - intoMinute + 20);
+        const uint32_t stepMs = kClockTickMin * 60000UL;
+        uint32_t localSec = clk.unixAtSync + clk.offsetMin * 60;
+        uint32_t intoStep = (uint32_t)(((uint64_t)(localSec % (kClockTickMin * 60)) * 1000 + msSinceSync()) % stepMs);
+        ms = min(ms, stepMs - intoStep + 20);
     }
     uint32_t now = millis();
+    if (diagView) {
+        uint32_t since = now - diagShownMs;
+        ms = min(ms, since >= kDiagTimeoutMs ? 1 : kDiagTimeoutMs - since);
+    }
     if (viewIdx != 0 || viewPage != 0) {
         uint32_t since = now - lastPressMs;
         ms = min(ms, since >= kHomeAfterMs ? 1 : kHomeAfterMs - since);
@@ -693,6 +847,8 @@ void startWatchdog() {
 
 void setup() {
     Serial.begin(115200);
+    resetReason = NRF_POWER->RESETREAS;
+    NRF_POWER->RESETREAS = 0xFFFFFFFF;  // write-1-to-clear, so the next boot reports its own cause
     myId = NRF_FICR->DEVICEID[0] & 0xFFFF;
     if (myId == pager::kBroadcast) myId = 0xFFFE;
     randomSeed(hwRandom());
@@ -759,20 +915,30 @@ void loop() {
     // Sleep until the radio, the button or a timer. FreeRTOS tickless idle
     // puts the nRF52 into System ON sleep while we wait here.
     xSemaphoreTake(wakeSem, pdMS_TO_TICKS(sleepMs()));
-    NRF_WDT->RR[0] = WDT_RR_RR_Reload;  // the loop runs at least once a minute
+    NRF_WDT->RR[0] = WDT_RR_RR_Reload;  // the loop runs at least every kIdleWakeMs
     bool rearm = millis() - lastListen >= kRxWatchdogMs;
     bool drawn = false;
 
     // Radio first: a packet sitting in the FIFO would be overwritten by a TX.
-    uint8_t shorts, holds;
+    uint8_t shorts, holds, diags;
     if (radioIrq) {
         radioIrq = false;
         rearm = !handlePacket();
         // Presses that began while a new message was drawn are dropped in the
         // ISR (ignorePressesBefore); others, e.g. during a sensor packet, count.
     }
-    takeButtonEvents(shorts, holds);
-    if (shorts || holds) {
+    takeButtonEvents(shorts, holds, diags);
+    if (diags && !diagView) {
+        diagView = true;
+        diagShownMs = millis();
+        redraw(Refresh::NoFull);
+        drawn = true;
+    } else if (diagView && (shorts || holds || diags || millis() - diagShownMs >= kDiagTimeoutMs)) {
+        diagView = false;  // any press, or the timeout, goes back
+        lastPressMs = millis();
+        redraw(Refresh::NoFull);
+        drawn = true;
+    } else if (shorts || holds) {
         rearm |= handleButton(shorts, holds);
         drawn = true;
     }
@@ -790,7 +956,7 @@ void loop() {
     bool ticked = tickOf(minute) != tickOf(drawnMinute);
     if (!drawn && ticked && minute >= 0 && minute % (60 * kFullRefreshEveryHours) < kClockTickMin) {
         redraw(Refresh::Full);
-    } else if (!drawn && (ticked || usbPower() != drawnUsb ||
+    } else if (!drawn && ((ticked && !lowBattery()) || usbPower() != drawnUsb || noLink() != drawnNoLink ||
                           // With a clock, a new reading waits for the next clock step.
                           (envDirty && !clk.valid) || (envShown && !envFresh()))) {
         // USB plug/unplug shows up at the next wake, at most a minute later.
