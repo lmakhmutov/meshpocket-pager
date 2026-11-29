@@ -30,7 +30,7 @@ Each change goes through, in order:
 2. a pass over new and changed comments and docs, removing ones that only make sense with the conversation history;
 3. an independent correctness review of the diff, then fixes and a rebuild.
 
-Commit when the owner asks, with a conventional-commit message that says what changed and why.
+Commit when the owner asks, with a conventional-commit message that says what changed and why. The repository is `lmakhmutov/meshpocket-pager` on GitHub; commits go out as `Lenar Makhmutov <admin@lmdev.tech>`, never under a personal address.
 
 ## Style
 

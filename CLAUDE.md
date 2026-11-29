@@ -1,12 +1,15 @@
 # CLAUDE.md
 
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
 LoRa pager system: MeshPocket pagers (`meshpocket/`), Wireless Stick V3 bases (`base/`), shared protocol (`common/pager_proto/`). Orientation is in @INIT.md, working rules in @AGENT.md, user-facing behaviour in `README.md`.
 
 ## Hard rules
 
 - Never build, test or install toolchains on this machine. Everything runs on the builder; how to reach it and the exact sync, build, test and image commands are in `.claude/memory/builder.md`. Stop at the first failed build: the merge step would otherwise pick up an old `firmware.bin`.
 - Builder addresses, credentials and other projects never go into tracked files.
-- Commit only when the owner asks. Push nowhere unless asked.
+- Commit only when the owner asks, and push only to `origin` (`git@github.com:lmakhmutov/meshpocket-pager.git`, branch `main`) when asked.
+- The project belongs to Lmakhmutov studio and follows `../agent.md`: commit as `Lenar Makhmutov <admin@lmdev.tech>`, push with the studio SSH key, and keep the studio credentials out of the tree.
 - Project memory lives in `.claude/memory/` (excluded from git). Update it there.
 
 ## After a code change
@@ -16,6 +19,19 @@ LoRa pager system: MeshPocket pagers (`meshpocket/`), Wireless Stick V3 bases (`
 3. Check new and changed comments and docs, then get an independent review of the diff and fix what holds up.
 4. Update `README.md` (Russian, for the user) and `INIT.md`/`AGENT.md` when behaviour, files or rules change.
 5. Report to the owner in Russian: what changed, the power cost on the pager, and whether a reflash of the bases and a re-release of the pagers is needed.
+
+## Tests
+
+Host tests live in `tests/` (env `native`, built with `-DPAGER_PROTO_NATIVE`). On the builder: `cd tests && pio test` for everything, `pio test -f <suite>` for one suite (suites are the folders under `tests/test/`).
+
+## How the pieces fit
+
+- Radio link. The pager sleeps in SX1262 RX duty-cycle mode (`listen()` in `meshpocket/src/main.cpp`), so base packets carry a long preamble (`preambleSymbols()`) that a sleeping pager can catch. The base listens all the time, so pager packets use the short preamble.
+- Delivery. The base sends `Msg` and retries with jitter until an `Ack` arrives (`Read` follows when the button is pressed). Both carry battery mV and the RSSI/SNR of the acked packet. Pagers ACK a broadcast in one of `kBroadcastAckSlots` random slots. Every base transmission counts against the channel's hourly duty limit from `regions.h`.
+- Time and sensors. A starting pager broadcasts `TimeReq`; each base answers `Time` in a random `timeSlotMs()` slot. Bases also send a periodic un-ACKed `Beacon` with time and, when present, sensor values.
+- Packet format. The header travels in clear because it holds the addressing. The payload is AES-128-CTR, followed by a 4-byte AES-CMAC over header and ciphertext. `kDefaultKey` applies until a key is configured.
+- Build chain. `meshpocket/scripts/make_uf2.py` writes the pager UF2 after the build. `base/scripts/embed_pager.py` copies it into `base/embed/pager.uf2` before the base build, and that file is served at `/pager.uf2`. If the pager was not built, an empty file is embedded and the web page reports the firmware as missing. `base/scripts/merge_image.py` then writes the merged flash image. That is why `meshpocket/` builds first.
+- Release. The base finds the UF2 blocks holding the `kProvisionMarker` slot and writes the settings text into them. The pager reads the text with `config_text.cpp`.
 
 ## Things that are easy to get wrong
 
