@@ -1095,6 +1095,15 @@ int16_t utcOffsetMinutes(time_t now) {
 }
 
 // Broadcast, so a second pager that asked meanwhile gets it too.
+// Sensor fields of a beacon (pager_proto.h). False when there is no reading.
+bool putEnv(uint8_t* e) {
+    if (env.type == Sensor::None || isnan(env.tempC)) return false;
+    pager::put16(e, (uint16_t)(int16_t)lroundf(env.tempC * 10));
+    pager::put16(e + 2, isnan(env.humidity) ? pager::kNoHumidity : (uint16_t)lroundf(env.humidity * 10));
+    pager::put16(e + 4, (uint16_t)lroundf(env.pressureHpa * 10));
+    return true;
+}
+
 Tx sendTime() {
     pager::Packet pkt{};
     pkt.type = pager::Type::Time;
@@ -1103,6 +1112,10 @@ Tx sendTime() {
     pkt.seq = ++serviceSeq;
     pkt.nonce = esp_random();
     pkt.len = pager::kTimePayloadLen;
+    if (putEnv(pkt.payload + pager::kTimePayloadLen + 1)) {
+        pkt.payload[pager::kTimePayloadLen] = pager::kBeaconHasTime | pager::kBeaconHasEnv;
+        pkt.len = pager::kBeaconPayloadLen;
+    }
     size_t n = pager::kHeaderLen + pkt.len + pager::kMicLen;
 
     // Stamp the moment the packet ends, when the pager reads its clock.
@@ -1143,14 +1156,7 @@ Tx sendBeacon() {
         pager::put16(pkt.payload + 6, ms % 1000);
         flags |= pager::kBeaconHasTime;
     }
-    uint8_t* e = pkt.payload + pager::kTimePayloadLen + 1;
-    if (env.type != Sensor::None && !isnan(env.tempC)) {
-        pager::put16(e, (uint16_t)(int16_t)lroundf(env.tempC * 10));
-        uint16_t hum = isnan(env.humidity) ? pager::kNoHumidity : (uint16_t)lroundf(env.humidity * 10);
-        pager::put16(e + 2, hum);
-        pager::put16(e + 4, (uint16_t)lroundf(env.pressureHpa * 10));
-        flags |= pager::kBeaconHasEnv;
-    }
+    if (putEnv(pkt.payload + pager::kTimePayloadLen + 1)) flags |= pager::kBeaconHasEnv;
     if (!flags) return Tx::Sent;  // nothing to tell
     pkt.payload[pager::kTimePayloadLen] = flags;
     Tx r = radioSend(pkt);
@@ -2813,6 +2819,7 @@ void apiRangeTestPost() {
         rangeTest.waiting = false;
         return apiRangeTestGet();
     }
+    if (rangeTest.running) return sendError(409, "a range test is already running; stop it first");
     uint16_t dst;
     const char* to = req["to"] | "";
     if (!*to || resolvePager(to, dst) != Resolve::Ok) return sendError(400, "to must be a pager that has reported in");

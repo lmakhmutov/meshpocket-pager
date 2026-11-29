@@ -35,8 +35,25 @@ constexpr int kFullRefreshEveryHours = 3;  // clock ticks ghost the header
 // this many minutes: each step costs an e-ink refresh.
 constexpr int kClockTickMin = 5;
 constexpr int kHistorySize = 8;
-constexpr int kBodyLines = 4;
-constexpr int kLineHeight = 20;
+// Message body fonts, largest first. A message takes the first one in which
+// it fits on one screen; one that fits none is paged in kPagedLayout. The body
+// spans y=17..108, between the header window and the footer.
+struct BodyLayout {
+    const uint8_t* font;
+    int8_t pitch;          // line height, px
+    int8_t firstBaseline;  // y of the first line's baseline
+    int8_t lines;          // lines per page
+};
+constexpr BodyLayout kLayouts[] = {
+    {u8g2_font_inr24_t_cyrillic, 34, 48, 2},  // ~20 characters, readable across a room; Й/Ё stay below the header
+    {u8g2_font_10x20_t_cyrillic, 20, 34, 4},
+    {u8g2_font_9x15_t_cyrillic, 15, 29, 6},
+    {u8g2_font_8x13_t_cyrillic, 13, 28, 7},
+    {u8g2_font_7x13_t_cyrillic, 13, 28, 7},  // a full 200-character message
+    {u8g2_font_6x13_t_cyrillic, 13, 28, 7},  // long words, many line breaks
+};
+constexpr int kLayoutCount = sizeof(kLayouts) / sizeof(kLayouts[0]);
+constexpr int kPagedLayout = 4;  // 7x13: smallest comfortable size for paging
 constexpr int kHeaderHeight = 16;
 constexpr uint32_t kSplashMs = 2000;  // boot screen time after its refresh ends
 
@@ -109,7 +126,7 @@ int historyHead = -1;
 int historyCount = 0;
 
 int viewIdx = 0;   // 0 = newest
-int viewPage = 0;  // page of kBodyLines within the shown message
+int viewPage = 0;  // page within the shown message
 uint32_t lastPressMs = 0;
 uint32_t lastBlinkMs = 0;
 
@@ -335,11 +352,10 @@ void sendAck(pager::Type type, uint16_t dst, uint16_t seq, int16_t rssi, float s
     send(type, dst, seq, extra, sizeof(extra));
 }
 
-// Word wrap for UTF-8 text. Breaks on spaces and '\n'. Draws lines
-// [firstLine, firstLine + maxLines) and returns the total line count.
-// With draw = false it only counts.
-// NOTE: a single word wider than the screen is clipped, not split.
-int drawWrapped(const char* s, int x, int y, int width, int firstLine, int maxLines, bool draw) {
+// Word wrap for UTF-8 text. Breaks on spaces and '\n'; a word wider than the
+// screen is split between characters. Draws lines [firstLine, firstLine +
+// maxLines) and returns the total line count. With draw = false it only counts.
+int drawWrapped(const char* s, int x, int y, int pitch, int width, int firstLine, int maxLines, bool draw) {
     // static: keeps ~400 bytes off the small loop-task stack.
     static char line[pager::kMaxTextUtf8 + 1];
     static char cand[pager::kMaxTextUtf8 + 1];
@@ -349,7 +365,7 @@ int drawWrapped(const char* s, int x, int y, int width, int firstLine, int maxLi
     auto flush = [&]() {
         int row = lines - firstLine;
         if (draw && row >= 0 && row < maxLines) {
-            text.setCursor(x, y + row * kLineHeight);
+            text.setCursor(x, y + row * pitch);
             text.print(line);
         }
         lines++;
@@ -363,11 +379,30 @@ int drawWrapped(const char* s, int x, int y, int width, int firstLine, int maxLi
 
         if (wl) {
             snprintf(cand, sizeof(cand), "%s%s%.*s", line, line[0] ? " " : "", (int)wl, w);
-            if (line[0] && text.getUTF8Width(cand) > width) {
-                flush();
-                snprintf(line, sizeof(line), "%.*s", (int)wl, w);
-            } else {
+            if (text.getUTF8Width(cand) <= width) {
                 strcpy(line, cand);
+            } else {
+                if (line[0]) flush();
+                snprintf(cand, sizeof(cand), "%.*s", (int)wl, w);
+                if (text.getUTF8Width(cand) <= width) {
+                    strcpy(line, cand);
+                } else {
+                    // Too long for one line: fill lines character by character.
+                    const char* p = w;
+                    while (p < w + wl) {
+                        const char* q = p + 1;
+                        while (q < w + wl && ((uint8_t)*q & 0xC0) == 0x80) q++;  // UTF-8 continuation bytes
+                        size_t ll = strlen(line);
+                        snprintf(cand, sizeof(cand), "%s%.*s", line, (int)(q - p), p);
+                        if (ll && text.getUTF8Width(cand) > width) {
+                            flush();
+                            snprintf(line, sizeof(line), "%.*s", (int)(q - p), p);
+                        } else {
+                            strcpy(line, cand);
+                        }
+                        p = q;
+                    }
+                }
             }
         }
         if (*s == '\n') flush();
@@ -377,11 +412,25 @@ int drawWrapped(const char* s, int x, int y, int width, int firstLine, int maxLi
     return lines;
 }
 
-int pageCount(const Message& m) {
-    text.setFont(u8g2_font_10x20_t_cyrillic);
-    int lines = drawWrapped(m.text, 2, 0, display.width() - 4, 0, 0, false);
-    return lines <= kBodyLines ? 1 : (lines + kBodyLines - 1) / kBodyLines;
+struct Layout {
+    const BodyLayout* body;
+    int pages;
+};
+
+// Depends on the text only, so the page count cannot change between presses.
+Layout layoutFor(const Message& m) {
+    const int width = display.width() - 4;
+    for (const BodyLayout& b : kLayouts) {
+        text.setFont(b.font);
+        if (drawWrapped(m.text, 2, 0, b.pitch, width, 0, 0, false) <= b.lines) return {&b, 1};
+    }
+    const BodyLayout& b = kLayouts[kPagedLayout];
+    text.setFont(b.font);
+    int lines = drawWrapped(m.text, 2, 0, b.pitch, width, 0, 0, false);
+    return {&b, (lines + b.lines - 1) / b.lines};
 }
+
+int pageCount(const Message& m) { return layoutFor(m).pages; }
 
 // Left: name (or ID) and clock. Right: message state, battery, USB mark.
 void drawHeader(const char* left, const char* right) {
@@ -501,7 +550,10 @@ void redraw(Refresh mode = Refresh::Auto) {
     drawnMinute = currentMinute();
     formatMinute(clock, sizeof(clock), drawnMinute);
     const Message* m = msgAt(viewIdx);
-    int pages = m ? pageCount(*m) : 0;
+    // The body layout is not needed for a clock tick.
+    Layout layout{nullptr, 0};
+    if (m && mode != Refresh::HeaderOnly) layout = layoutFor(*m);
+    int pages = layout.pages;
 
     // Temperature and humidity from the base, if recent: "23° 45%".
     char envStr[16] = "";
@@ -554,7 +606,9 @@ void redraw(Refresh mode = Refresh::Auto) {
         if (diagView) {
             drawDiagnostics();
         } else if (m) {
-            drawWrapped(m->text, 2, 34, display.width() - 4, viewPage * kBodyLines, kBodyLines, true);
+            const BodyLayout& b = *layout.body;
+            text.setFont(b.font);
+            drawWrapped(m->text, 2, b.firstBaseline, b.pitch, display.width() - 4, viewPage * b.lines, b.lines, true);
             drawFooter(*m, pages);
         } else {
             text.setCursor(2, 34);
@@ -618,6 +672,16 @@ bool inHistory(uint16_t from, uint16_t seq) {
 }
 
 // Returns true if it already re-armed RX.
+// Sensor fields of a BEACON or TIME payload (pager_proto.h).
+void takeEnv(const pager::Packet& pkt) {
+    const uint8_t* e = pkt.payload + pager::kTimePayloadLen + 1;
+    envData.temp10 = (int16_t)pager::get16(e);
+    envData.hum10 = pager::get16(e + 2);
+    envData.tick = xTaskGetTickCount();
+    envData.valid = true;
+    envDirty = true;
+}
+
 bool handlePacket() {
     uint8_t buf[256];  // a foreign LoRa packet can be up to 255 bytes
     size_t n = radio.getPacketLength();
@@ -705,14 +769,7 @@ bool handlePacket() {
             }
             // Sensor values from our own base only: with two bases they would
             // otherwise alternate.
-            if ((flags & pager::kBeaconHasEnv) && (!homeBase || pkt.src == homeBase)) {
-                const uint8_t* e = pkt.payload + pager::kTimePayloadLen + 1;
-                envData.temp10 = (int16_t)pager::get16(e);
-                envData.hum10 = pager::get16(e + 2);
-                envData.tick = xTaskGetTickCount();
-                envData.valid = true;
-                envDirty = true;
-            }
+            if ((flags & pager::kBeaconHasEnv) && (!homeBase || pkt.src == homeBase)) takeEnv(pkt);
             break;
         }
         case pager::Type::Time: {
@@ -728,6 +785,10 @@ bool handlePacket() {
             clk.valid = true;
             nextTimeRequest = millis() + kTimeResyncMs;
             timeRetryMs = kTimeRetryMinMs;
+            if (pkt.len >= pager::kBeaconPayloadLen && (pkt.payload[pager::kTimePayloadLen] & pager::kBeaconHasEnv) &&
+                pkt.src == homeBase) {
+                takeEnv(pkt);
+            }
             break;  // the loop redraws the header if the minute changed
         }
         default:

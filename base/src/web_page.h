@@ -13,12 +13,12 @@
     "form,.box{display:flex;flex-direction:column;gap:8px;margin-bottom:12px}"                          \
     "input,textarea,button,select{font:inherit;padding:8px;border:1px solid #bbb;border-radius:6px;background:#fff}" \
     "textarea{min-height:70px}button{background:#2563eb;color:#fff;border:0;cursor:pointer}"            \
-    "button.sec{background:#e5e7eb;color:#222}.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1;min-width:0}" \
+    "button.sec{background:#e5e7eb;color:#222}button:disabled{opacity:.45;cursor:default}.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1;min-width:0}" \
     "table{width:100%;border-collapse:collapse;font-size:.9em}"                                         \
     "td,th{padding:6px 4px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}"            \
     ".queued,.sending{color:#a16207}.delivered{color:#2563eb}.read{color:#15803d}.failed{color:#b91c1c}" \
     ".err{color:#b91c1c;min-height:1.2em}#nets button{text-align:left;background:#fff;color:#222;border:1px solid #bbb}.fw{display:flex;gap:4px;align-items:center;flex:1;min-width:0}.fw>input,.fw>select{flex:1;min-width:0}.hb{background:#e5e7eb;color:#222;border-radius:50%;width:28px;height:28px;padding:0;flex:none;font-weight:bold}.help{background:#eef4ff;border-left:3px solid #2563eb;padding:6px 8px;font-size:.85em;color:#333}.row>.help{flex-basis:100%}[hidden]{display:none!important}.ok{color:#15803d}tr.picked td{background:#dcfce7}.flash{outline:3px solid #16a34a}.note{color:#666;font-size:.85em}"           \
-    "#cnt{color:#666;font-size:.85em;text-align:right}#cnt.over{color:#b91c1c}a{color:#2563eb}"         \
+    "#cnt{color:#666;font-size:.85em;text-align:right}#cnt.over{color:#b91c1c}td.txt{overflow-wrap:anywhere;white-space:pre-wrap;width:50%}a{color:#2563eb}"         \
     "</style>"
 
 #define PAGE_COMMON_JS                                                                                  \
@@ -36,7 +36,7 @@ const char kWebPage[] PROGMEM = R"HTML(<!doctype html>
 <h1 id="h">Pager base</h1><div id="st">...</div>
 
 <form id="f">
-<textarea id="text" placeholder="Сообщение" required></textarea><div id="cnt">0/200 символов</div>
+<textarea id="text" placeholder="Сообщение" required></textarea><div id="cnt">0/200</div>
 <select id="to" title="Кому"><option value="*">Всем пейджерам</option></select>
 <button>Отправить</button><div id="err" class="err"></div>
 </form>
@@ -49,7 +49,7 @@ const char kWebPage[] PROGMEM = R"HTML(<!doctype html>
 <div class="box">
 <div class="row"><select id="rtto" title="Пейджер"><option value="">Пейджер</option></select><input id="rtn" type="number" min="1" max="50" value="20" title="сколько пингов">
 <input id="rti" type="number" min="2" max="60" value="5" title="интервал, с"></div>
-<div class="row"><button id="rtgo" type="button">Начать</button><button class="sec" id="rtstop" type="button">Стоп</button></div>
+<div class="row"><button id="rtgo" type="button">Начать</button><button class="sec" id="rtstop" type="button" disabled>Стоп</button></div>
 <div id="rtst" class="note">Пинги по одному, без повторов: видно, сколько доходит и какой сигнал в обе стороны. Пейджер их не показывает.</div>
 <table id="rtt" hidden><thead><tr><th>#</th><th>Итог</th><th>База слышит</th><th>Пейджер слышит</th></tr></thead><tbody id="rtr"></tbody></table>
 </div>
@@ -59,18 +59,34 @@ const char kWebPage[] PROGMEM = R"HTML(<!doctype html>
 <script>)HTML" PAGE_COMMON_JS R"HTML(
 const names={queued:"в очереди",sending:"отправка",delivered:"доставлено",read:"прочитано",failed:"нет ответа"};
 function who(id,name){return esc(name||id)}
-// The pager limit is in UTF-8 bytes; Cyrillic letters take two each.
-// Bytes on air (pager_proto.h encodeText): ASCII and Russian letters take one
-// byte, any other character one plus its UTF-8 length.
-function bytes(){
- let n=0;
- for(const ch of $("text").value){
-  const c=ch.codePointAt(0);
-  n+=c<128||(c>=0x410&&c<=0x44F)||c===0x401||c===0x451?1:1+new TextEncoder().encode(ch).length;
- }
- return n;
+// Bytes on air (pager_proto.h encodeText): ASCII, Russian letters and the
+// common typography take one byte, any other character one plus its UTF-8 length.
+const oneByte=new Set([..."…€‘’“”•–—«°№»"].map(c=>c.codePointAt(0)));
+function chBytes(ch){
+ const c=ch.codePointAt(0);
+ return c<128||(c>=0x410&&c<=0x44F)||c===0x401||c===0x451||oneByte.has(c)?1:1+new TextEncoder().encode(ch).length;
 }
-$("text").oninput=()=>{const n=bytes();$("cnt").textContent=n+"/200 символов";$("cnt").className=n>200?"over":""};
+function bytes(){let n=0;for(const ch of $("text").value)n+=chBytes(ch);return n}
+// Input past the limit is cut off, so what is typed is what gets sent. Only the
+// newly inserted part is trimmed (found against the last accepted value), and
+// not while a keyboard is still composing a word.
+let lastText="";
+function limitText(){
+ const t=$("text"),v=t.value;
+ let n=bytes();
+ if(n>200){
+  let pre=0;while(pre<v.length&&pre<lastText.length&&v[pre]===lastText[pre])pre++;
+  let suf=0;while(suf<v.length-pre&&suf<lastText.length-pre&&v[v.length-1-suf]===lastText[lastText.length-1-suf])suf++;
+  const head=v.slice(0,pre),tail=v.slice(v.length-suf);
+  let room=200;for(const ch of head+tail)room-=chBytes(ch);
+  let mid="";for(const ch of v.slice(pre,v.length-suf)){const b=chBytes(ch);if(b>room)break;room-=b;mid+=ch}
+  t.value=head+mid+tail;t.setSelectionRange(head.length+mid.length,head.length+mid.length);n=bytes();
+ }
+ lastText=t.value;
+ $("cnt").textContent=`${n}/200`+(n>=200?": больше не поместится":"");$("cnt").className=n>=200?"over":"";
+}
+$("text").oninput=e=>{if(!(e&&e.isComposing))limitText()};
+$("text").addEventListener("compositionend",limitText);
 async function refresh(){
  try{
   const s=await get("/api/status");
@@ -80,7 +96,7 @@ async function refresh(){
   $("st").textContent=s.error?s.error+" (токен задаётся в настройках)":`${s.id}, ${s.ip}, ${s.freq_mhz.toFixed(3)} МГц, режим ${s.mode_name}, ${s.power_dbm} дБм, WiFi ${s.wifi_rssi} dBm, в очереди ${s.queued}`+(s.time?`, ${s.time}`:"")+envText+
    `, эфир ${(s.airtime_hour_ms/1000).toFixed(1)} с за час`+(s.airtime_limit_ms?` из ${(s.airtime_limit_ms/1000).toFixed(0)}`:"");
   const m=await get("/api/messages");
-  if(Array.isArray(m))$("log").innerHTML=m.map(x=>`<tr><td>${x.seq}</td><td>${x.to=="all"?"всем":who(x.to,x.to_name)}</td><td>${esc(x.text)}</td>`+
+  if(Array.isArray(m))$("log").innerHTML=m.map(x=>`<tr><td>${x.seq}</td><td>${x.to=="all"?"всем":who(x.to,x.to_name)}</td><td class="txt">${esc(x.text)}</td>`+
    `<td class="${x.state}">${names[x.state]||x.state}${x.from_pager?` (${who(x.from_pager,x.from_name)}, ${x.rssi} dBm)`:""}</td></tr>`).join("");
   const p=await get("/api/pagers");
   if(Array.isArray(p)){
@@ -144,6 +160,7 @@ function deletePager(ref,bound,name){
 let rtTimer=null;
 async function rtPoll(){
  const s=await get("/api/rangetest");if(s.error)return;
+ $("rtgo").disabled=!!s.running;$("rtstop").disabled=!s.running;
  if(s.sent){
   $("rtt").hidden=false;
   $("rtr").innerHTML=s.results.slice().reverse().map(x=>`<tr><td>${x.n}</td><td class="${x.state=="ok"?"read":x.state=="lost"?"failed":"sending"}">${{ok:"дошёл",lost:"потерян",waiting:"ждём"}[x.state]}</td>`+
@@ -154,8 +171,10 @@ async function rtPoll(){
 }
 $("rtgo").onclick=async()=>{
  if(!$("rtto").value){$("rtst").textContent="Выбери пейджер";return}
+ $("rtgo").disabled=true;  // until rtPoll sees the result, so a double tap cannot start twice
  const [r,j]=await post("/api/rangetest",{to:$("rtto").value,count:+$("rtn").value,interval:+$("rti").value});
- if(!r.ok){$("rtst").textContent=j.error;return}rtPoll();
+ if(!r.ok)$("rtst").textContent=r.status===409?"Тест уже идёт: дождись конца или нажми Стоп":j.error;
+ rtPoll();
 };
 $("rtstop").onclick=async()=>{await post("/api/rangetest",{action:"stop"});rtPoll()};
 rtPoll();

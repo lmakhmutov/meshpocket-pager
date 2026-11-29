@@ -137,6 +137,8 @@ enum class Type : uint8_t {
     Beacon = 6,   // base -> broadcast every 30 min, not ACKed: a TIME payload (zeros if the
                   // base has no time), then uint8 flags, int16 temp (0.1 C), uint16
                   // humidity (0.1 %, kNoHumidity if absent), uint16 pressure (0.1 hPa)
+                  // TIME answers carry the same flags and sensor fields when the
+                  // base has a sensor, so a freshly started pager shows them at once.
     Ping = 7,     // base -> pager, range test: answered with Pong, never shown
     Pong = 8,     // pager -> base, answer to Ping; payload as Ack. Its own type, so
                   // a late answer can never be taken for a message's ACK
@@ -182,10 +184,10 @@ inline uint32_t ackSlotMs(const Modem& m) {
     return airtimeMs(m, kHeaderLen + kAckPayloadLen + kMicLen, kShortPreambleSymbols) + 150;
 }
 
-// Airtime of a TIME answer (long preamble) plus a margin: bases answering one
-// TIMEREQ pick different slots of this length so they do not overlap.
+// Airtime of the longest TIME answer (with sensor fields, long preamble) plus
+// a margin: bases answering one TIMEREQ pick different slots of this length.
 inline uint32_t timeSlotMs(const Modem& m) {
-    return airtimeMs(m, kHeaderLen + kTimePayloadLen + kMicLen, preambleSymbols(m)) + 150;
+    return airtimeMs(m, kHeaderLen + kBeaconPayloadLen + kMicLen, preambleSymbols(m)) + 150;
 }
 
 constexpr size_t kKeyLen = 16;
