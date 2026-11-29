@@ -17,7 +17,7 @@
     "table{width:100%;border-collapse:collapse;font-size:.9em}"                                         \
     "td,th{padding:6px 4px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}"            \
     ".queued,.sending{color:#a16207}.delivered{color:#2563eb}.read{color:#15803d}.failed{color:#b91c1c}" \
-    ".err{color:#b91c1c;min-height:1.2em}#nets button{text-align:left;background:#fff;color:#222;border:1px solid #bbb}.fw{display:flex;gap:4px;align-items:center;flex:1;min-width:0}.fw>input,.fw>select{flex:1;min-width:0}.hb{background:#e5e7eb;color:#222;border-radius:50%;width:28px;height:28px;padding:0;flex:none;font-weight:bold}.help{background:#eef4ff;border-left:3px solid #2563eb;padding:6px 8px;font-size:.85em;color:#333}.row>.help{flex-basis:100%}[hidden]{display:none!important}.ok{color:#15803d}.note{color:#666;font-size:.85em}"           \
+    ".err{color:#b91c1c;min-height:1.2em}#nets button{text-align:left;background:#fff;color:#222;border:1px solid #bbb}.fw{display:flex;gap:4px;align-items:center;flex:1;min-width:0}.fw>input,.fw>select{flex:1;min-width:0}.hb{background:#e5e7eb;color:#222;border-radius:50%;width:28px;height:28px;padding:0;flex:none;font-weight:bold}.help{background:#eef4ff;border-left:3px solid #2563eb;padding:6px 8px;font-size:.85em;color:#333}.row>.help{flex-basis:100%}[hidden]{display:none!important}.ok{color:#15803d}tr.picked td{background:#dcfce7}.flash{outline:3px solid #16a34a}.note{color:#666;font-size:.85em}"           \
     "#cnt{color:#666;font-size:.85em;text-align:right}#cnt.over{color:#b91c1c}a{color:#2563eb}"         \
     "</style>"
 
@@ -37,8 +37,7 @@ const char kWebPage[] PROGMEM = R"HTML(<!doctype html>
 
 <form id="f">
 <textarea id="text" placeholder="Сообщение" required></textarea><div id="cnt">0/200 символов</div>
-<input id="to" list="pl" placeholder="Кому: имя или ID (пусто: всем)">
-<datalist id="pl"></datalist>
+<select id="to" title="Кому"><option value="*">Всем пейджерам</option></select>
 <button>Отправить</button><div id="err" class="err"></div>
 </form>
 <table><thead><tr><th>#</th><th>Кому</th><th>Текст</th><th>Статус</th></tr></thead><tbody id="log"></tbody></table>
@@ -48,7 +47,7 @@ const char kWebPage[] PROGMEM = R"HTML(<!doctype html>
 <div id="perr" class="err"></div>
 <h2>Тест дальности</h2>
 <div class="box">
-<div class="row"><input id="rtto" list="pl" placeholder="Пейджер: имя или ID"><input id="rtn" type="number" min="1" max="50" value="20" title="сколько пингов">
+<div class="row"><select id="rtto" title="Пейджер"><option value="">Пейджер</option></select><input id="rtn" type="number" min="1" max="50" value="20" title="сколько пингов">
 <input id="rti" type="number" min="2" max="60" value="5" title="интервал, с"></div>
 <div class="row"><button id="rtgo" type="button">Начать</button><button class="sec" id="rtstop" type="button">Стоп</button></div>
 <div id="rtst" class="note">Пинги по одному, без повторов: видно, сколько доходит и какой сигнал в обе стороны. Пейджер их не показывает.</div>
@@ -102,9 +101,23 @@ async function refresh(){
      `<td>${deliv}</td><td${quiet?' class="failed"':""}>${seen}</td>`+
      `<td><button class="sec" type="button" data-act="rename" ${attrs}>имя</button> `+
      `<button class="sec" type="button" data-act="delete" ${attrs}>удалить</button></td></tr>`}).join("");
-   $("pl").innerHTML=p.filter(x=>x.id).map(x=>`<option value="${esc(x.name||x.id)}">`).join("");
+   pagerPickers(p);
   }
  }catch(e){$("st").textContent="нет связи с базой"}
+}
+// "Кому" and the range-test pager come from the registry, keyed by ID so a
+// rename keeps the choice. Rebuilt only when the list changes, so an open
+// dropdown is not reset by the refresh. If the chosen pager disappears, the
+// picker falls back to "choose", never to "all".
+let pickerKey="";
+function pagerPickers(p){
+ const opts=p.map(x=>({v:x.id||"",t:x.name?`${x.name} (${x.id||"ждёт подключения"})`:x.id,ok:!!x.id}));
+ const key=JSON.stringify(opts);if(key===pickerKey)return;pickerKey=key;
+ const fill=(sel,head)=>{const keep=sel.value;
+  sel.innerHTML=head+opts.map(o=>`<option value="${esc(o.v)}"${o.ok?"":" disabled"}>${esc(o.t)}</option>`).join("");
+  sel.value=keep==="*"||opts.some(o=>o.ok&&o.v===keep)?keep:""};
+ fill($("to"),'<option value="">Выбери получателя</option><option value="*">Всем пейджерам</option>');
+ fill($("rtto"),`<option value="">${opts.some(o=>o.ok)?"Выбери пейджер":"Нет пейджеров на связи"}</option>`);
 }
 $("pagers").onclick=e=>{
  const b=e.target.closest("button[data-act]");if(!b)return;
@@ -140,7 +153,8 @@ async function rtPoll(){
  clearTimeout(rtTimer);if(s.running)rtTimer=setTimeout(rtPoll,1500);
 }
 $("rtgo").onclick=async()=>{
- const [r,j]=await post("/api/rangetest",{to:$("rtto").value.trim(),count:+$("rtn").value,interval:+$("rti").value});
+ if(!$("rtto").value){$("rtst").textContent="Выбери пейджер";return}
+ const [r,j]=await post("/api/rangetest",{to:$("rtto").value,count:+$("rtn").value,interval:+$("rti").value});
  if(!r.ok){$("rtst").textContent=j.error;return}rtPoll();
 };
 $("rtstop").onclick=async()=>{await post("/api/rangetest",{action:"stop"});rtPoll()};
@@ -148,7 +162,8 @@ rtPoll();
 $("f").onsubmit=async e=>{
  e.preventDefault();$("err").textContent="";
  if(bytes()>200){$("err").textContent="Слишком длинно: больше 200 символов (эмодзи и редкие знаки считаются за несколько)";return}
- const body={text:$("text").value};if($("to").value)body.to=$("to").value;
+ const to=$("to").value;if(!to){$("err").textContent="Выбери получателя";return}
+ const body={text:$("text").value};if(to!=="*")body.to=to;
  const [r,j]=await post("/api/send",body);
  if(r.ok){$("text").value="";$("text").oninput()}else $("err").textContent=j.error||r.status;
  refresh();
@@ -444,11 +459,26 @@ async function pollScan(){
   const top=[...s.results].sort((a,b)=>a.lora_pct-b.lora_pct||a.rssi_avg-b.rssi_avg).slice(0,12);
   $("scanr").innerHTML=top.map(x=>`<tr><td>${x.freq}</td>`+
    `<td>${x.rssi_avg} dBm</td><td>${x.rssi_max} dBm</td><td>${x.lora_pct}%</td>`+
-   `<td><button class="sec" type="button" onclick="pickFreq('${x.freq}')">выбрать</button></td></tr>`).join("");
+   `<td><button class="sec" type="button" data-freq="${x.freq}">${x.freq===pickedFreq?"выбрано":"выбрать"}</button></td></tr>`).join("");
+  for(const tr of $("scanr").rows)if(tr.cells[0].textContent===pickedFreq)tr.className="picked";
  }
  if(s.state=="queued"||s.state=="running")scanTimer=setTimeout(pollScan,1000);
 }
-function pickFreq(f){if(curRegion().channels.length){$("chan").value=f;powerInfo()}else $("freq").value=f}
+// The chosen frequency goes into the field at the top of the section; it takes
+// effect after "Сохранить радио".
+let pickedFreq="";
+$("scanr").onclick=e=>{
+ const b=e.target.closest("button[data-freq]");if(!b)return;
+ const f=b.dataset.freq,r=curRegion();let field;
+ if(r.channels.length){
+  if(!r.channels.some(c=>c.freq===f)){$("scanst").textContent=`${f} МГц нет в каналах выбранного региона. Скан шёл по сохранённому региону: сохрани регион и просканируй ещё раз.`;return}
+  field=$("chan");field.value=f;powerInfo();
+ }else{field=$("freq");field.value=f}
+ pickedFreq=f;
+ for(const tr of $("scanr").rows){const sel=tr.cells[0].textContent===f;tr.className=sel?"picked":"";tr.querySelector("button").textContent=sel?"выбрано":"выбрать"}
+ $("scanst").textContent=`Выбрано ${f} МГц. Чтобы применить, нажми "Сохранить радио".`;
+ field.scrollIntoView({block:"center",behavior:"smooth"});field.classList.add("flash");setTimeout(()=>field.classList.remove("flash"),1500);
+};
 $("scan").onclick=async()=>{const [r,j]=await post("/api/scan",{});if(!r.ok){$("scanst").textContent=j.error;return}clearTimeout(scanTimer);pollScan()};
 load();loadTime();loadFw();pollScan();setInterval(load,5000);setInterval(loadTime,5000);
 </script></body></html>)HTML";

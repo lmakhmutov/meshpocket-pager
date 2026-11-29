@@ -2724,14 +2724,7 @@ String pagerConfigText(const char* name) {
     return buf;
 }
 
-// UF2 block: 32-byte header, 476 bytes of data (256 used), 4-byte end magic.
-constexpr size_t kUf2Block = 512;
-constexpr uint32_t kUf2Magic0 = 0x0A324655, kUf2Magic1 = 0x9E5D5157, kUf2MagicEnd = 0x0AB16F30;
-constexpr uint32_t kUf2FlagFamily = 0x00002000, kUf2FamilyNrf52840 = 0xADA52840;
-
-void putLe32(uint8_t* p, uint32_t v) {
-    for (int i = 0; i < 4; i++) p[i] = v >> (8 * i);
-}
+constexpr size_t kUf2Block = pager::kUf2BlockSize;
 
 void servePagerFirmware() {
     size_t len = pagerUf2End - pagerUf2Start;
@@ -2740,10 +2733,9 @@ void servePagerFirmware() {
     server.send_P(200, "application/octet-stream", (PGM_P)pagerUf2Start, len);
 }
 
-// The firmware plus one more flash page that carries the settings
-// (pager_proto.h, kProvisionAddr). Every block's total count is rewritten so
-// the bootloader waits for the extra blocks. POST with a JSON body, so a
-// web page the user happens to open cannot trigger it.
+// The pager firmware with this base's settings written into its settings
+// slot (pager_proto.h). POST with a JSON body, so a web page the user
+// happens to open cannot trigger it.
 void apiPagerRelease() {
     if (!authorized()) return;  // the image holds the network key
     JsonDocument req;
@@ -2762,39 +2754,23 @@ void apiPagerRelease() {
     existing->releasedFp = radioFingerprint();
     savePagers();
 
+    // Same blocks as the plain image; only the settings slot's are replaced.
     static uint8_t page[pager::kProvisionPage];
-    memset(page, 0xFF, sizeof(page));
     String text = pagerConfigText(name.c_str());
-    putLe32(page, pager::kProvisionMagic);
-    putLe32(page + 4, text.length());
-    putLe32(page + 8, pager::crc32((const uint8_t*)text.c_str(), text.length()));
-    memcpy(page + pager::kProvisionHeader, text.c_str(), text.length());
+    long slot = pager::findProvisionSlot(pagerUf2Start, len);
+    if (slot < 0) return sendError(500, "embedded pager firmware has no settings slot");
+    if (!pager::makeProvisionPage(page, text.c_str(), text.length())) return sendError(500, "settings do not fit");
 
-    const uint32_t fwBlocks = len / kUf2Block;
-    const uint32_t extraBlocks = pager::kProvisionPage / 256;
-    const uint32_t total = fwBlocks + extraBlocks;
     server.sendHeader("Content-Disposition", "attachment; filename=\"meshpocket-configured.uf2\"");
-    server.setContentLength(total * kUf2Block);
+    server.setContentLength(len);
     server.send(200, "application/octet-stream", "");
-
     uint8_t block[kUf2Block];
-    for (uint32_t i = 0; i < fwBlocks; i++) {
+    const uint32_t blocks = len / kUf2Block;
+    for (uint32_t i = 0; i < blocks; i++) {
         memcpy(block, pagerUf2Start + i * kUf2Block, kUf2Block);
-        putLe32(block + 24, total);  // numBlocks
-        server.sendContent((const char*)block, kUf2Block);
-    }
-    for (uint32_t i = 0; i < extraBlocks; i++) {
-        memset(block, 0, sizeof(block));
-        putLe32(block, kUf2Magic0);
-        putLe32(block + 4, kUf2Magic1);
-        putLe32(block + 8, kUf2FlagFamily);
-        putLe32(block + 12, pager::kProvisionAddr + i * 256);
-        putLe32(block + 16, 256);
-        putLe32(block + 20, fwBlocks + i);
-        putLe32(block + 24, total);
-        putLe32(block + 28, kUf2FamilyNrf52840);
-        memcpy(block + 32, page + i * 256, 256);
-        putLe32(block + kUf2Block - 4, kUf2MagicEnd);
+        if (i >= (uint32_t)slot && i < slot + pager::kProvisionBlocks) {
+            memcpy(block + 32, page + (i - slot) * pager::kUf2BlockPayload, pager::kUf2BlockPayload);
+        }
         server.sendContent((const char*)block, kUf2Block);
     }
 }

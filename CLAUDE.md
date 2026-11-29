@@ -20,7 +20,7 @@ LoRa pager system: MeshPocket pagers (`meshpocket/`), Wireless Stick V3 bases (`
 ## Things that are easy to get wrong
 
 - `pager_proto.h` is compiled into both firmwares and into the host tests (`PAGER_PROTO_NATIVE` hides RadioLib). Any protocol change means both firmwares and a re-release of every pager; no compatibility between versions is kept.
-- The pager app must stay below 0xEC000: that page holds the settings the base bakes into the UF2 (`maximum_size` in `meshpocket/boards/heltec_mesh_pocket.json`).
+- Pager settings travel inside the pager image: a 4 KB slot (`kSettingsSlot` in `meshpocket/src/config.cpp`) that the base overwrites on release. The UF2 bootloader drops blocks outside its app area and then never finishes the copy, so nothing may be written outside the firmware's own address range.
 - Range-test pings have their own seq counter and are answered with Pong, not Ack, so a late answer can never mark a message delivered. Keep new request types apart the same way.
 - The base's OLED is 64x32 (0.49"), with the top 5 rows under a sticker.
 - Screen and web text is Russian; code, comments and logs are English.

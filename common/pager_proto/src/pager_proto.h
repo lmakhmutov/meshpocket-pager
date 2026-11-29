@@ -218,12 +218,14 @@ inline void put32(uint8_t* p, uint32_t v) {
 
 inline uint32_t get32(const uint8_t* p) { return get16(p) | ((uint32_t)get16(p + 2) << 16); }
 
-// Settings baked into a pager UF2 by the base: one 4 KB flash page just
-// below the Adafruit core's InternalFS (0xED000). The pager board's
-// maximum_size stops the app at 0xEC000 so a build can never overlap it.
-// Layout: magic, text length, CRC32 of the text, then CONFIG.TXT text.
-constexpr uint32_t kProvisionAddr = 0xEC000;
+// Settings baked into a pager UF2 by the base. The pager firmware reserves a
+// 4 KB slot inside its own image, starting with kProvisionMarker; the base
+// finds the UF2 blocks that hold it and overwrites them. Keeping the slot
+// inside the app means the bootloader accepts every block (it drops blocks
+// outside its app area and then never finishes the copy).
+// Filled layout: magic, text length, CRC32 of the text, then the settings text.
 constexpr uint32_t kProvisionPage = 4096;
+constexpr char kProvisionMarker[16] = "PAGER-SETTINGS?";
 constexpr uint32_t kProvisionMagic = 0x47464350;  // "PCFG"
 constexpr size_t kProvisionHeader = 12;
 
@@ -234,6 +236,39 @@ inline uint32_t crc32(const uint8_t* p, size_t n) {
         for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320 & -(c & 1));
     }
     return ~c;
+}
+
+// UF2 blocks: 512 bytes, target address at 12, payload size at 16, payload at 32.
+constexpr size_t kUf2BlockSize = 512;
+constexpr size_t kUf2BlockPayload = 256;
+constexpr uint32_t kProvisionBlocks = kProvisionPage / kUf2BlockPayload;
+
+// Index of the UF2 block where the settings slot starts, or -1 when the image
+// has no slot (or a damaged one).
+inline long findProvisionSlot(const uint8_t* uf2, size_t len) {
+    const size_t blocks = len / kUf2BlockSize;
+    for (size_t i = 0; i + kProvisionBlocks <= blocks; i++) {
+        const uint8_t* b = uf2 + i * kUf2BlockSize;
+        if (memcmp(b + 32, kProvisionMarker, sizeof(kProvisionMarker)) != 0) continue;
+        const uint32_t start = get32(b + 12);
+        for (uint32_t k = 0; k < kProvisionBlocks; k++) {
+            const uint8_t* bk = b + k * kUf2BlockSize;
+            if (get32(bk + 12) != start + k * kUf2BlockPayload || get32(bk + 16) != kUf2BlockPayload) return -1;
+        }
+        return (long)i;
+    }
+    return -1;
+}
+
+// Fills a kProvisionPage buffer with the settings text. False if it does not fit.
+inline bool makeProvisionPage(uint8_t* page, const char* text, size_t len) {
+    if (len == 0 || len > kProvisionPage - kProvisionHeader) return false;
+    memset(page, 0xFF, kProvisionPage);
+    put32(page, kProvisionMagic);
+    put32(page + 4, len);
+    put32(page + 8, crc32((const uint8_t*)text, len));
+    memcpy(page + kProvisionHeader, text, len);
+    return true;
 }
 
 inline bool isForMe(const Packet& pkt, uint16_t myId) {

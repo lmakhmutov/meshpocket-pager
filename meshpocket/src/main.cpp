@@ -587,7 +587,7 @@ void drawSplash() {
         // Antenna and waves (top half arcs, two pixels thick).
         display.fillRect(61, 22, 4, 18, ink);
         display.fillCircle(63, 22, 3, ink);
-        for (int r = 8; r <= 24; r += 8) {
+        for (int r = 8; r <= 16; r += 8) {  // a third arc would cross the frame
             display.drawCircleHelper(63, 22, r, 0x1 | 0x2, ink);
             display.drawCircleHelper(63, 22, r + 1, 0x1 | 0x2, ink);
         }

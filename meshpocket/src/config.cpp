@@ -8,6 +8,11 @@ using namespace Adafruit_LittleFS_Namespace;
 namespace {
 constexpr const char* kPath = "/config.txt";
 constexpr size_t kMaxText = 2048;
+
+// The base overwrites this slot in a released UF2 (see pager_proto.h). The rest
+// stays zero, which reads as "no settings".
+__attribute__((used, aligned(256))) const char kSettingsSlot[pager::kProvisionPage] = "PAGER-SETTINGS?";
+static_assert(sizeof(pager::kProvisionMarker) == 16, "marker is one 16-byte string");
 }  // namespace
 
 bool loadConfig(Config& cfg) {
@@ -23,7 +28,9 @@ bool loadConfig(Config& cfg) {
 }
 
 bool applyProvisioning(Config& cfg) {
-    const uint8_t* page = (const uint8_t*)pager::kProvisionAddr;
+    const uint8_t* page = (const uint8_t*)kSettingsSlot;
+    // The compiler knows the slot's build-time contents; make it read flash.
+    asm volatile("" : "+r"(page));
     uint32_t magic, len, crc;
     memcpy(&magic, page, 4);
     memcpy(&len, page + 4, 4);

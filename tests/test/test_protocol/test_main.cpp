@@ -172,6 +172,40 @@ static void test_regions_fit_hardware() {
     TEST_ASSERT_NOT_NULL(regions::channel(*eu, kDefaultFreqKHz));  // default frequency is in the default plan
 }
 
+// A fake UF2 of `n` blocks from 0x26000, with the settings slot at block `at`.
+static void fakeUf2(uint8_t* uf2, size_t n, long at) {
+    memset(uf2, 0, n * kUf2BlockSize);
+    for (size_t i = 0; i < n; i++) {
+        uint8_t* b = uf2 + i * kUf2BlockSize;
+        put32(b + 12, 0x26000 + i * kUf2BlockPayload);
+        put32(b + 16, kUf2BlockPayload);
+    }
+    if (at >= 0) memcpy(uf2 + at * kUf2BlockSize + 32, kProvisionMarker, sizeof(kProvisionMarker));
+}
+
+static void test_provision_slot() {
+    static uint8_t uf2[40 * kUf2BlockSize];
+    fakeUf2(uf2, 40, 7);
+    TEST_ASSERT_EQUAL_INT32(7, findProvisionSlot(uf2, sizeof(uf2)));
+    fakeUf2(uf2, 40, -1);
+    TEST_ASSERT_EQUAL_INT32(-1, findProvisionSlot(uf2, sizeof(uf2)));
+    fakeUf2(uf2, 40, 30);  // only 10 blocks left, the slot needs 16
+    TEST_ASSERT_EQUAL_INT32(-1, findProvisionSlot(uf2, sizeof(uf2)));
+    fakeUf2(uf2, 40, 7);
+    put32(uf2 + 12 * kUf2BlockSize + 12, 0xEC000);  // a gap inside the slot
+    TEST_ASSERT_EQUAL_INT32(-1, findProvisionSlot(uf2, sizeof(uf2)));
+
+    static uint8_t page[kProvisionPage];
+    const char* text = "name=A\n";
+    TEST_ASSERT_TRUE(makeProvisionPage(page, text, strlen(text)));
+    TEST_ASSERT_EQUAL_HEX32(kProvisionMagic, get32(page));
+    TEST_ASSERT_EQUAL_UINT32(strlen(text), get32(page + 4));
+    TEST_ASSERT_EQUAL_HEX32(crc32((const uint8_t*)text, strlen(text)), get32(page + 8));
+    TEST_ASSERT_EQUAL_MEMORY(text, page + kProvisionHeader, strlen(text));
+    TEST_ASSERT_FALSE(makeProvisionPage(page, text, 0));
+    TEST_ASSERT_FALSE(makeProvisionPage(page, text, kProvisionPage));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_crc32_check_value);
@@ -185,5 +219,6 @@ int main() {
     RUN_TEST(test_parse_config_fields_and_errors);
     RUN_TEST(test_format_parse_roundtrip);
     RUN_TEST(test_regions_fit_hardware);
+    RUN_TEST(test_provision_slot);
     return UNITY_END();
 }
