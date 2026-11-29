@@ -1,0 +1,151 @@
+#include "config.h"
+
+#include <Arduino.h>
+#include <InternalFileSystem.h>
+
+using namespace Adafruit_LittleFS_Namespace;
+
+namespace {
+
+constexpr const char* kPath = "/config.txt";
+constexpr size_t kMaxText = 2048;
+
+// Trims spaces, tabs and a trailing CR in place.
+char* trim(char* s) {
+    while (*s == ' ' || *s == '\t') s++;
+    char* e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = 0;
+    return s;
+}
+
+}  // namespace
+
+bool parseConfig(const char* text, size_t len, Config& out, char* err, size_t errLen) {
+    static char buf[kMaxText + 1];  // static: the loop task stack is small
+    if (len > kMaxText) {
+        snprintf(err, errLen, "файл больше %u байт", (unsigned)kMaxText);
+        return false;
+    }
+    memcpy(buf, text, len);
+    buf[len] = 0;
+
+    Config cfg = out;
+    int lineNo = 0;
+    int fields = 0;
+    // Skip a UTF-8 BOM that some editors add.
+    char* next = (len >= 3 && memcmp(buf, "\xEF\xBB\xBF", 3) == 0) ? buf + 3 : buf;
+    while (next) {
+        char* line = next;
+        char* nl = strchr(line, '\n');
+        next = nl ? nl + 1 : nullptr;
+        if (nl) *nl = 0;
+        lineNo++;
+        char* hash = strchr(line, '#');
+        if (hash) *hash = 0;
+        char* s = trim(line);
+        if (!*s) continue;
+
+        char* eq = strchr(s, '=');
+        if (!eq) {
+            snprintf(err, errLen, "строка %d: нет '='", lineNo);
+            return false;
+        }
+        *eq = 0;
+        char* key = trim(s);
+        char* val = trim(eq + 1);
+
+        fields++;
+        if (strcmp(key, "name") == 0) {
+            if (strlen(val) > pager::kMaxName) {
+                snprintf(err, errLen, "имя длиннее %u байт", (unsigned)pager::kMaxName);
+                return false;
+            }
+            strcpy(cfg.name, val);
+        } else if (strcmp(key, "channel") == 0) {
+            char* end;
+            long ch = strtol(val, &end, 10);
+            if (!*val || *end || ch < 0 || ch >= pager::kChannelCount) {
+                snprintf(err, errLen, "channel: 0..%d", pager::kChannelCount - 1);
+                return false;
+            }
+            cfg.channel = ch;
+        } else if (strcmp(key, "mode") == 0) {
+            char* end;
+            long m = strtol(val, &end, 10);
+            if (!*val || *end || m < 0 || m >= pager::kModeCount) {
+                snprintf(err, errLen, "mode: 0..%d", pager::kModeCount - 1);
+                return false;
+            }
+            cfg.mode = m;
+        } else if (strcmp(key, "key") == 0) {
+            if (!*val) {
+                cfg.keySet = false;
+            } else if (pager::parseKey(val, cfg.key)) {
+                cfg.keySet = true;
+            } else {
+                snprintf(err, errLen, "key: нужно 32 hex-символа");
+                return false;
+            }
+        } else {
+            snprintf(err, errLen, "строка %d: неизвестно '%.12s'", lineNo, key);
+            return false;
+        }
+    }
+    if (!fields) {
+        snprintf(err, errLen, "в файле нет настроек");
+        return false;
+    }
+    out = cfg;
+    return true;
+}
+
+size_t formatConfig(const Config& cfg, char* buf, size_t cap) {
+    char key[2 * pager::kKeyLen + 1] = "";
+    if (cfg.keySet) pager::formatKey(cfg.key, key);
+    int n = snprintf(buf, cap,
+                     "# Настройки пейджера. Сохрани файл и извлеки диск, пейджер применит их сам.\r\n"
+                     "#\r\n"
+                     "# name: имя на экране и на базе, до %u байт (кириллица занимает 2 байта)\r\n"
+                     "name=%s\r\n"
+                     "#\r\n"
+                     "# channel: 0..%d, должен совпадать с базой\r\n"
+                     "#   0 = 868.7625, 1 = 868.8875, 2 = 869.0125, 3 = 869.1375 МГц\r\n"
+                     "channel=%d\r\n"
+                     "#\r\n"
+                     "# mode: режим передачи, должен совпадать с базой\r\n"
+                     "#   0 = быстрый (SF7), 1 = средний (SF9), 2 = дальний (SF11),\r\n"
+                     "#   3 = максимальный (SF12, дальше всего, но приём тратит в ~4 раза больше)\r\n"
+                     "mode=%d\r\n"
+                     "#\r\n"
+                     "# key: 32 hex-символа, тот же, что на базе.\r\n"
+                     "# Пусто: общий ключ по умолчанию, сообщения может прочитать кто угодно.\r\n"
+                     "key=%s\r\n",
+                     (unsigned)pager::kMaxName, cfg.name, pager::kChannelCount - 1, cfg.channel, cfg.mode, key);
+    return n < 0 ? 0 : min((size_t)n, cap - 1);
+}
+
+bool loadConfig(Config& cfg) {
+    if (!InternalFS.begin()) return false;
+    File f = InternalFS.open(kPath, FILE_O_READ);
+    if (!f) return true;  // first boot: defaults
+    static char buf[kMaxText];
+    size_t n = f.read(buf, sizeof(buf));
+    f.close();
+    char err[48];
+    parseConfig(buf, n, cfg, err, sizeof(err));  // a bad file keeps the defaults
+    return true;
+}
+
+// Written to a temp file and renamed, so a reset mid-write keeps the old one.
+bool saveConfig(const Config& cfg) {
+    static constexpr const char* kTmp = "/config.tmp";
+    static char buf[kMaxText];
+    size_t n = formatConfig(cfg, buf, sizeof(buf));
+    InternalFS.remove(kTmp);  // FILE_O_WRITE appends to an existing file
+    File f = InternalFS.open(kTmp, FILE_O_WRITE);
+    if (!f) return false;
+    bool ok = f.write((const uint8_t*)buf, n) == n;
+    f.close();
+    if (!ok) return false;
+    return InternalFS.rename(kTmp, kPath);  // littlefs rename replaces the target
+}
