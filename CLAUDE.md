@@ -10,6 +10,7 @@ LoRa pager system: MeshPocket pagers (`meshpocket/`), Wireless Stick V3 bases (`
 - Builder addresses, credentials and other projects never go into tracked files.
 - Commit only when the owner asks, and push only to `origin` (`git@github.com:lmakhmutov/meshpocket-pager.git`, branch `main`) when asked.
 - The project belongs to Lmakhmutov studio and follows `../agent.md`: commit as `Lenar Makhmutov <admin@lmdev.tech>`, push with the studio SSH key, and keep the studio credentials out of the tree.
+- Every commit message ends with the trailer `Co-Authored-By: Claude <noreply@anthropic.com>` (the owner asked for it).
 - Project memory lives in `.claude/memory/` (excluded from git). Update it there.
 
 ## After a code change
