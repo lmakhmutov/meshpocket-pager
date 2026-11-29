@@ -69,15 +69,6 @@ bool parseConfig(const char* text, size_t len, Config& out, char* err, size_t er
                 return false;
             }
             cfg.freqKHz = khz;
-        } else if (strcmp(key, "channel") == 0) {
-            // Older firmware used fixed channels; keep such files working.
-            char* end;
-            long ch = strtol(val, &end, 10);
-            if (!*val || *end || ch < 0 || ch > 3) {
-                snprintf(err, errLen, "channel устарел, используй freq=");
-                return false;
-            }
-            cfg.freqKHz = pager::legacyChannelKHz(ch);
         } else if (strcmp(key, "power") == 0) {
             char* end;
             long p = strtol(val, &end, 10);
@@ -156,6 +147,39 @@ bool loadConfig(Config& cfg) {
     f.close();
     char err[48];
     parseConfig(buf, n, cfg, err, sizeof(err));  // a bad file keeps the defaults
+    return true;
+}
+
+bool applyProvisioning(Config& cfg) {
+    const uint8_t* page = (const uint8_t*)pager::kProvisionAddr;
+    uint32_t magic, len, crc;
+    memcpy(&magic, page, 4);
+    memcpy(&len, page + 4, 4);
+    memcpy(&crc, page + 8, 4);
+    if (magic != pager::kProvisionMagic || len == 0 || len > pager::kProvisionPage - pager::kProvisionHeader) return false;
+    const char* text = (const char*)page + pager::kProvisionHeader;
+    if (pager::crc32((const uint8_t*)text, len) != crc) return false;
+
+    // Applied once per flashing, so later CONFIG.TXT edits win until the
+    // next UF2 with new settings.
+    static constexpr const char* kCrcPath = "/provision.crc";
+    uint32_t applied = 0;
+    File f = InternalFS.open(kCrcPath, FILE_O_READ);
+    if (f) {
+        f.read((uint8_t*)&applied, 4);
+        f.close();
+    }
+    if (applied == crc) return false;
+
+    char err[64];
+    if (!parseConfig(text, len, cfg, err, sizeof(err)) || !saveConfig(cfg)) return false;
+    // Marked applied only once saved, so a failed save is retried next boot.
+    InternalFS.remove(kCrcPath);
+    f = InternalFS.open(kCrcPath, FILE_O_WRITE);
+    if (f) {
+        f.write((const uint8_t*)&crc, 4);
+        f.close();
+    }
     return true;
 }
 

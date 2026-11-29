@@ -70,10 +70,6 @@ inline int16_t configureRadio(SX1262& radio, uint32_t freqKHz, int mode, int pow
     return st;
 }
 
-// channel=0..3 from older CONFIG.TXT files: 868.7625 + 0.125 * ch MHz,
-// rounded to the nearest kHz.
-inline uint32_t legacyChannelKHz(int ch) { return (8687625 + 1250 * ch + 5) / 10; }
-
 // "869.525" -> 869525. Up to three decimals; false on anything else.
 inline bool parseFreqMHz(const char* s, uint32_t& khz) {
     uint32_t whole = 0, frac = 0;
@@ -154,6 +150,24 @@ inline void put32(uint8_t* p, uint32_t v) {
 }
 
 inline uint32_t get32(const uint8_t* p) { return get16(p) | ((uint32_t)get16(p + 2) << 16); }
+
+// Settings baked into a pager UF2 by the base: one 4 KB flash page just
+// below the Adafruit core's InternalFS (0xED000). The pager board's
+// maximum_size stops the app at 0xEC000 so a build can never overlap it.
+// Layout: magic, text length, CRC32 of the text, then CONFIG.TXT text.
+constexpr uint32_t kProvisionAddr = 0xEC000;
+constexpr uint32_t kProvisionPage = 4096;
+constexpr uint32_t kProvisionMagic = 0x47464350;  // "PCFG"
+constexpr size_t kProvisionHeader = 12;
+
+inline uint32_t crc32(const uint8_t* p, size_t n) {
+    uint32_t c = 0xFFFFFFFF;
+    while (n--) {
+        c ^= *p++;
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320 & -(c & 1));
+    }
+    return ~c;
+}
 
 inline bool isForMe(const Packet& pkt, uint16_t myId) {
     return pkt.dst == myId || pkt.dst == kBroadcast;

@@ -5,35 +5,62 @@
 // WiFi: with no saved network, when the saved one does not connect within
 // 30 s, or after holding PRG for 3 s, the base opens its own open access
 // point (name on the OLED) with a captive portal to /setup. Holding PRG for
-// 10 s also clears the API token. All settings live in NVS.
+// 10 s also clears the API token and a static IP. All settings live in NVS.
 //
 // HTTP:
 //   GET  /               send form and message log
 //   GET  /setup          WiFi, radio frequency scan, key, base settings
 //   POST /api/send       {"text": "...", "to": "Маша" or "1A2B"}; without "to" (or "") it is a broadcast
 //   GET  /api/messages   recent messages with their state
-//   GET  /api/pagers     pagers heard so far, with names
+//   GET  /api/pagers     pager registry: names, IDs, last heard
+//   POST /api/pagers     {"action": "add", "name"} registers a name before the pager
+//                        reports in; {"action": "rename", "id", "name"};
+//                        {"action": "delete", "id" or "name", "confirm": the same
+//                        name, or the ID for an unnamed pager}
 //   GET  /api/status     base ID, IP, queue length, time
 //   GET  /api/settings   all settings (WiFi password excluded)
-//   POST /api/settings   any subset of: wifi_ssid, wifi_pass, freq (MHz), mode,
-//                        power (dBm), key, hostname, timezone, api_token
+//   POST /api/settings   any subset of: base_name, wifi_ssid, wifi_pass, ip_mode
+//                        ("dhcp" or "static"), ip, gateway, netmask, dns, freq
+//                        (MHz), mode, power (dBm), key, hostname, timezone,
+//                        api_token, mqtt_host, mqtt_port, mqtt_user, mqtt_pass,
+//                        mqtt_topic
+//
+// MQTT (optional, set on /setup), under the topic prefix (default pager/<ID>):
+//   <prefix>/send          in: {"text", "to"} like /api/send, or plain text for all
+//   <prefix>/send/result   out: {"seq"} or {"error"}
+//   <prefix>/message       out: a message whenever its state changes
+//   <prefix>/status        out, retained: "online" / "offline" (last will)
+//   <prefix>/info          out, retained: base name, ID, IP, radio settings
+//   <prefix>/env           out, retained: sensor reading
+//   <prefix>/pagers        out, retained: pager registry
 //   GET  /api/wifi/scan  nearby WiFi networks
 //   POST /api/scan       start a scan of 863-870 MHz; GET /api/scan for results
 //   POST /api/time       {"unix_ms": ...}: set the clock from the browser (no internet)
+//   GET  /api/export     all settings and the pager registry as a JSON file
+//   POST /api/import     the same JSON; applied, then the base reboots
+//   GET  /pager.uf2      pager firmware built together with this base firmware;
+//                        with ?name=... the base's radio settings and that name are
+//                        baked in (needs the API token if one is set) and the name
+//                        is registered
 //   POST /api/reboot
 // With an API token set, /api/* needs "Authorization: Bearer <token>".
 //
 // Serial: "hello" broadcasts, "@1A2B hello" or "@Маша hello" goes to one pager.
 //
-// Optional BME280 on I2C (GPIO 2 SDA / 3 SCL, or on the OLED bus 17/18):
-// found at boot, then temperature, humidity and pressure go to all pagers
-// every 10 minutes. Wiring: docs/bme280-wiring.svg.
+// Optional I2C parts (GPIO 2 SDA / 3 SCL, or on the OLED bus 17/18), found
+// at boot: a BME280 or BMP280 whose readings go to all pagers every 10
+// minutes, and a DS3231 that keeps the time through reboots and internet
+// outages. Wiring: docs/bme280-wiring.svg.
 
 #include <Adafruit_BME280.h>
+#include <Adafruit_BMP280.h>
 #include <Arduino.h>
+#include <RTClib.h>
 #include <ArduinoJson.h>
 #include <DNSServer.h>
 #include <ESPmDNS.h>
+#include <LittleFS.h>
+#include <PubSubClient.h>
 #include <Preferences.h>
 #include <RadioLib.h>
 #include <SPI.h>
@@ -62,9 +89,13 @@ constexpr int kSensorSda = 2, kSensorScl = 3;
 // After a message, wait for the pager's ACK airtime (ackSlotMs) plus this.
 constexpr uint32_t kAckMarginMs = 3000;
 constexpr int kMaxTries = 3;
-constexpr int kLogSize = 16;              // ring of recent messages, indexed by seq
+constexpr int kLogSize = 64;              // ring of recent messages, indexed by seq
 constexpr int kMaxQueued = kLogSize / 2;  // so queued entries are never overwritten
-constexpr int kMaxPagers = 16;
+constexpr int kMaxPagers = 32;
+// Pager registry and message log live in LittleFS so a power cut loses
+// neither names nor queued messages.
+constexpr const char* kPagersFile = "/pagers.json";
+constexpr const char* kMessagesFile = "/messages.json";
 // The scan steps through the whole band in 125 kHz channels on a grid that
 // contains the default 869.525 MHz.
 constexpr uint32_t kScanStepKHz = 125;
@@ -85,6 +116,7 @@ constexpr uint32_t kPrgHoldMs = 3000;
 constexpr uint32_t kPrgResetMs = 10000;  // clears the API token
 constexpr uint32_t kEnvEveryMs = 10 * 60000;
 constexpr uint32_t kEnvFirstMs = 20000;  // first reading after boot
+constexpr uint32_t kStatusShowMs = 3000;  // an event replaces the IP row this long
 
 SPIClass loraSpi(FSPI);
 SX1262 radio = new Module(kLoraNss, kLoraDio1, kLoraRst, kLoraBusy, loraSpi);
@@ -95,23 +127,45 @@ DNSServer dns;
 Preferences prefs;
 pager::Cipher cipher;
 Adafruit_BME280 bme;
+Adafruit_BMP280* bmp = nullptr;  // its constructor needs the bus, known after the probe
+RTC_DS3231 rtc;
 
 // What the sensor probe found, and the last reading.
+enum class Sensor { None, Bme280, Bmp280 };
 struct {
-    bool present = false;
-    uint8_t chipId = 0;  // 0x60 BME280, 0x58 BMP280 (no humidity, not supported)
+    Sensor type = Sensor::None;
     uint8_t addr = 0;
     const char* bus = "";
-    float tempC = NAN, humidity = NAN, pressureHpa = NAN;
+    float tempC = NAN, humidity = NAN, pressureHpa = NAN;  // humidity stays NAN on a BMP280
     uint32_t nextSend = kEnvFirstMs;
 } env;
+
+struct {
+    bool present = false;
+    const char* bus = "";
+} rtcInfo;
+volatile bool rtcNeedsWrite = false;  // set when the clock is synced, written in loop()
 
 volatile bool radioIrq = false;
 uint16_t myId;
 uint16_t txSeq = 0;
 
+// Pager firmware embedded at build time (scripts/embed_pager.py).
+extern const uint8_t pagerUf2Start[] asm("_binary_embed_pager_uf2_start");
+extern const uint8_t pagerUf2End[] asm("_binary_embed_pager_uf2_end");
+
+WiFiClient mqttNet;
+PubSubClient mqtt(mqttNet);
+uint32_t mqttLastTry = 0;
+// A failed connect blocks the loop for a few seconds (TCP connect, DNS), so
+// retries back off from 15 s to 5 min while the broker stays unreachable.
+constexpr uint32_t kMqttRetryMinMs = 15000;
+constexpr uint32_t kMqttRetryMaxMs = 5 * 60000;
+uint32_t mqttRetryMs = kMqttRetryMinMs;
+
 // Everything the user can change, kept in NVS.
 struct {
+    String baseName;  // empty: "База <ID>"
     uint32_t freqKHz = pager::kDefaultFreqKHz;
     int mode = pager::kDefaultMode;
     int power = pager::kDefaultTxPowerDbm;
@@ -122,6 +176,10 @@ struct {
     String hostname = "pager-base";
     String timezone = "MSK-3";
     String apiToken;  // empty: API open on the LAN and on the setup AP
+    bool staticIp = false;
+    String ip, gateway, netmask, dns;
+    String mqttHost, mqttUser, mqttPass, mqttTopic;  // empty host: MQTT off
+    int mqttPort = 1883;
 } cfg;
 
 // WiFi: STA to the saved network, AP for setup, or both while switching.
@@ -131,6 +189,7 @@ uint32_t netSince = 0;     // when the current Net state began
 uint32_t lastStaTry = 0;
 char apSsid[24];
 bool reconnectRequested = false;  // set by /api/settings, handled in loop()
+bool ipOnlyChange = false;        // reconnect without opening the AP
 bool rebootRequested = false;
 
 enum class State : uint8_t { Empty, Queued, Sending, Delivered, Read, Failed };
@@ -154,24 +213,44 @@ struct Outgoing {
     int16_t rssi = 0;
     int tries = 0;
     uint32_t deadline = 0;
+    uint32_t created = 0;  // unix time, 0 if the clock was unknown
     char text[pager::kMaxPayload + 1] = {};
 };
+// Flushed to flash from loop(): a new message at once, state changes at most
+// every kMessagesSaveMs (the whole log is rewritten each time).
+bool messagesDirty = false;
+bool messagesUrgent = false;
+uint32_t lastMessagesSave = 0;
+constexpr uint32_t kMessagesSaveMs = 5000;
+void mqttPublishMessage(const Outgoing& m);
+
+// A message changed state: save it and tell MQTT.
+void messageChanged(const Outgoing& m) {
+    messagesDirty = true;
+    mqttPublishMessage(m);
+}
 
 Outgoing msgLog[kLogSize];
 Outgoing* current = nullptr;  // the message on air, waiting for ACK
 uint32_t holdUntil = 0;       // after a broadcast, other pagers may still be busy ACKing
 
-// Pagers we have heard. Names arrive with TIMEREQ and are kept in flash.
+// Pager registry. A name is given on the base (with the pager's UF2)
+// and waits with id 0 until that pager first reports in with TIMEREQ, which
+// carries its name; from then the base name is authoritative.
 struct PagerInfo {
-    uint16_t id = 0;
+    bool used = false;
+    uint16_t id = 0;  // 0: registered, not heard yet
     char name[pager::kMaxName + 1] = "";
+    char reported[pager::kMaxName + 1] = "";  // what the pager itself calls itself
     int16_t rssi = 0;
+    uint32_t lastSeen = 0;  // unix time of the last packet, 0 if unknown
     uint32_t lastSeenMs = 0;
     bool seen = false;  // heard since boot
 };
 PagerInfo pagers[kMaxPagers];
-// NVS writes are deferred and rate-limited so a burst of packets from new
-// IDs cannot wear out the flash.
+// Writes caused by radio traffic are deferred and rate-limited, so a burst
+// of packets from new IDs cannot wear out the flash. Edits from the web
+// are saved at once.
 bool pagersDirty = false;
 uint32_t lastPagersSave = 0;
 constexpr uint32_t kPagersSaveMs = 60000;
@@ -205,8 +284,18 @@ void copyUtf8(char* dst, size_t cap, const char* src) {
     dst[n] = 0;
 }
 
-char status[24] = "";
-char lastEvent[24] = "";
+// Short event text ("Маша: доставлено") shown instead of the IP for a moment.
+char status[40] = "";
+uint32_t statusUntil = 0;
+
+void setStatus(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(status, sizeof(status), fmt, ap);
+    va_end(ap);
+    statusUntil = millis() + kStatusShowMs;
+    Serial.println(status);
+}
 String serialLine;
 
 void IRAM_ATTR onRadioIrq() { radioIrq = true; }
@@ -227,92 +316,152 @@ bool apActive() { return net == Net::ApOnly || net == Net::ApTrying || net == Ne
 // ---- Pager names ----
 
 PagerInfo* findPager(uint16_t id) {
+    if (!id) return nullptr;
     for (auto& p : pagers) {
-        if (p.id == id) return &p;
+        if (p.used && p.id == id) return &p;
     }
     return nullptr;
 }
 
-int countPagersNamed(const char* name, PagerInfo** first) {
-    int n = 0;
-    *first = nullptr;
-    if (!*name) return 0;
+// Includes registered names still waiting for their pager.
+PagerInfo* findPagerByName(const char* name) {
+    if (!*name) return nullptr;
     for (auto& p : pagers) {
-        if (p.id && strcmp(p.name, name) == 0) {
-            if (!n) *first = &p;
-            n++;
-        }
+        if (p.used && strcmp(p.name, name) == 0) return &p;
     }
-    return n;
+    return nullptr;
 }
 
-struct StoredPager {
-    uint16_t id;
-    char name[pager::kMaxName + 1];
-};
+uint32_t nowUnix() {
+    time_t t = time(nullptr);
+    return t > 1700000000 ? (uint32_t)t : 0;
+}
 
-// Only named pagers are kept; unnamed ones are rediscovered from traffic.
+// Writes JSON to a temp file and renames it, so a power cut mid-write
+// leaves the previous file intact.
+bool writeJsonFile(const char* path, JsonDocument& doc) {
+    String tmp = String(path) + ".tmp";
+    File f = LittleFS.open(tmp, "w");
+    if (!f) return false;
+    bool ok = serializeJson(doc, f) > 0;
+    f.close();
+    return ok && LittleFS.rename(tmp, path);
+}
+
+bool readJsonFile(const char* path, JsonDocument& doc) {
+    File f = LittleFS.open(path, "r");
+    if (!f) return false;
+    bool ok = !deserializeJson(doc, f);
+    f.close();
+    return ok;
+}
+
+void mqttPublishPagers();
+
 void savePagers() {
-    StoredPager stored[kMaxPagers] = {};
-    for (int i = 0, j = 0; i < kMaxPagers; i++) {
-        if (!pagers[i].id || !pagers[i].name[0]) continue;
-        stored[j].id = pagers[i].id;
-        memcpy(stored[j].name, pagers[i].name, sizeof(stored[j].name));
-        j++;
+    JsonDocument doc;
+    JsonArray arr = doc.to<JsonArray>();
+    for (auto& p : pagers) {
+        if (!p.used) continue;
+        JsonObject o = arr.add<JsonObject>();
+        o["id"] = p.id;
+        o["name"] = p.name;
+        o["reported"] = p.reported;
+        o["last_seen"] = p.lastSeen;
     }
-    prefs.putBytes("pagers", stored, sizeof(stored));
+    if (!writeJsonFile(kPagersFile, doc)) Serial.println("pagers: save failed");
     pagersDirty = false;
+    mqttPublishPagers();
     lastPagersSave = millis();
 }
 
 void loadPagers() {
-    StoredPager stored[kMaxPagers] = {};
-    if (prefs.getBytes("pagers", stored, sizeof(stored)) != sizeof(stored)) return;
-    for (int i = 0; i < kMaxPagers; i++) {
-        pagers[i].id = stored[i].id;
-        memcpy(pagers[i].name, stored[i].name, sizeof(pagers[i].name));
-        pagers[i].name[pager::kMaxName] = 0;
+    JsonDocument doc;
+    if (!readJsonFile(kPagersFile, doc)) return;
+    int i = 0;
+    for (JsonObject o : doc.as<JsonArray>()) {
+        if (i >= kMaxPagers) break;
+        PagerInfo& p = pagers[i++];
+        p.used = true;
+        p.id = o["id"] | 0;
+        copyUtf8(p.name, sizeof(p.name), o["name"] | "");
+        copyUtf8(p.reported, sizeof(p.reported), o["reported"] | "");
+        p.lastSeen = o["last_seen"] | 0;
     }
 }
 
-// Records that a pager was heard; name is null unless the packet carries one.
-void notePager(uint16_t id, int16_t rssi, const char* name) {
-    PagerInfo* p = findPager(id);
-    if (!p) {
-        // New pager: take a free slot, or the one heard least recently.
-        p = &pagers[0];
-        for (auto& q : pagers) {
-            if (!q.id) {
-                p = &q;
-                break;
-            }
-            if (!q.seen || (p->seen && (int32_t)(q.lastSeenMs - p->lastSeenMs) < 0)) p = &q;
+// A free slot, else the least recently heard pager without a name, then the
+// least recently heard named one. Waiting entries (just provisioned, not
+// heard yet) go last.
+PagerInfo* allocPager() {
+    PagerInfo* best = nullptr;
+    for (auto& p : pagers) {
+        if (!p.used) return &p;
+    }
+    for (int pass = 0; pass < 3 && !best; pass++) {
+        for (auto& p : pagers) {
+            bool unnamed = p.id && !p.name[0], named = p.id && p.name[0];
+            if ((pass == 0 && !unnamed) || (pass == 1 && !named)) continue;
+            if (!best || p.lastSeen < best->lastSeen) best = &p;
         }
-        if (p->name[0]) pagersDirty = true;  // a named pager is pushed out
-        *p = PagerInfo{};
+    }
+    *best = PagerInfo{};
+    return best;
+}
+
+// Records that a pager was heard; name is non-null when the packet carries
+// the pager's own name (TIMEREQ).
+void notePager(uint16_t id, int16_t rssi, const char* name) {
+    char clipped[pager::kMaxName + 1] = "";
+    if (name) copyUtf8(clipped, sizeof(clipped), name);
+
+    PagerInfo* p = findPager(id);
+    if (!p && clipped[0]) {
+        // First report from a pager whose name was registered on the base.
+        PagerInfo* waiting = findPagerByName(clipped);
+        if (waiting && !waiting->id) {
+            waiting->id = id;
+            p = waiting;
+            pagersDirty = true;
+        }
+    }
+    if (!p) {
+        p = allocPager();
+        p->used = true;
         p->id = id;
+        // Unknown to the base: take the pager's name unless it is taken.
+        if (clipped[0] && !findPagerByName(clipped)) memcpy(p->name, clipped, sizeof(clipped));
+        pagersDirty = true;
+    }
+    if (name && strcmp(p->reported, clipped) != 0) {
+        memcpy(p->reported, clipped, sizeof(clipped));
+        if (!p->name[0] && clipped[0] && !findPagerByName(clipped)) memcpy(p->name, clipped, sizeof(clipped));
+        pagersDirty = true;
     }
     p->rssi = rssi;
     p->lastSeenMs = millis();
     p->seen = true;
-    if (name) {
-        char clipped[sizeof(p->name)];
-        copyUtf8(clipped, sizeof(clipped), name);
-        if (strcmp(p->name, clipped) != 0) {
-            memcpy(p->name, clipped, sizeof(clipped));
-            pagersDirty = true;
-        }
-    }
+    if (uint32_t t = nowUnix()) p->lastSeen = t;
 }
 
-enum class Resolve { Ok, Unknown, Ambiguous };
+// For the web form and the API. Returns an error message or null.
+const char* checkPagerName(const char* name, const PagerInfo* self) {
+    size_t n = strlen(name);
+    if (n == 0 || n > pager::kMaxName) return "name must be 1..16 bytes";
+    if (strpbrk(name, "#\r\n")) return "name must not contain # or line breaks";
+    PagerInfo* other = findPagerByName(name);
+    if (other && other != self) return "this name is already taken";
+    return nullptr;
+}
+
+enum class Resolve { Ok, Unknown, Waiting };
 
 // "Маша", "1A2B" -> id. Names win over hex, so a pager called "abcd" works.
+// Names are unique in the registry; Waiting means the name is registered but
+// its pager has not reported in yet.
 Resolve resolvePager(const char* s, uint16_t& out) {
-    PagerInfo* p;
-    int named = countPagersNamed(s, &p);
-    if (named > 1) return Resolve::Ambiguous;
-    if (named == 1) {
+    if (PagerInfo* p = findPagerByName(s)) {
+        if (!p->id) return Resolve::Waiting;
         out = p->id;
         return Resolve::Ok;
     }
@@ -332,7 +481,10 @@ const char* pagerName(uint16_t id) {
 
 // Where the clock came from; NTP overrides a browser setting when it syncs.
 const char* volatile timeSource = "none";
-void onNtpSync(struct timeval*) { timeSource = "ntp"; }
+void onNtpSync(struct timeval*) {
+    timeSource = "ntp";
+    rtcNeedsWrite = true;
+}
 
 // ---- Settings ----
 
@@ -349,6 +501,17 @@ void loadSettings() {
     cfg.hostname = prefs.getString("hostname", "pager-base");
     cfg.timezone = prefs.getString("tz", "MSK-3");
     cfg.apiToken = prefs.getString("api_token", "");
+    cfg.baseName = prefs.getString("base_name", "");
+    cfg.mqttHost = prefs.getString("mqtt_host", "");
+    cfg.mqttPort = prefs.getInt("mqtt_port", 1883);
+    cfg.mqttUser = prefs.getString("mqtt_user", "");
+    cfg.mqttPass = prefs.getString("mqtt_pass", "");
+    cfg.mqttTopic = prefs.getString("mqtt_topic", "");
+    cfg.staticIp = prefs.getBool("static_ip", false);
+    cfg.ip = prefs.getString("ip", "");
+    cfg.gateway = prefs.getString("gateway", "");
+    cfg.netmask = prefs.getString("netmask", "255.255.255.0");
+    cfg.dns = prefs.getString("dns", "");
 }
 
 void applyRadioConfig() {
@@ -368,9 +531,9 @@ bool timeValid() { return time(nullptr) > 1700000000; }
 
 int drawnMinute = -1;
 
-// 64x32: four rows of 8 px, 12 characters each in the 5x8 font.
+// 64x32: big HH:MM on top, then the IP (or an event, or the AP name and
+// address in turn), then WiFi bars, the sensor reading and TX state.
 void draw() {
-    char line[32];
     char clock[8] = "--:--";
     drawnMinute = -1;
     if (timeValid()) {
@@ -382,39 +545,60 @@ void draw() {
     }
 
     oled.clearBuffer();
-    // "12:34 869.525 р1" is 16 characters: the 4x6 font fits exactly. The ID
-    // is in the AP name and on the web page.
-    oled.setFont(u8g2_font_4x6_t_cyrillic);
-    snprintf(line, sizeof(line), "%s %lu.%03lu р%d", clock, (unsigned long)(cfg.freqKHz / 1000),
-             (unsigned long)(cfg.freqKHz % 1000), cfg.mode);
-    oled.setCursor(0, 6);
-    oled.print(line);
+    oled.setFont(u8g2_font_logisoso16_tn);
+    oled.drawStr((64 - oled.getStrWidth(clock)) / 2, 16, clock);
 
-    // The 4x6 font fits 16 characters: enough for an IP or the AP name.
     oled.setFont(u8g2_font_4x6_t_cyrillic);
-    if (apActive()) {
-        // AP name, address.
-        oled.setCursor(0, 15);
-        oled.print(apSsid);
-        oled.setCursor(0, 23);
-        oled.print("без пароля");
-        oled.setCursor(0, 31);
-        oled.print(net == Net::ApLinger ? WiFi.localIP().toString() : WiFi.softAPIP().toString());
-        oled.sendBuffer();
-        return;
-    }
-    oled.setCursor(0, 15);
-    if (WiFi.status() == WL_CONNECTED) {
-        oled.print(WiFi.localIP().toString());
+    String row;
+    if ((int32_t)(millis() - statusUntil) < 0) {
+        row = status;
+    } else if (net == Net::ApLinger) {
+        row = WiFi.localIP().toString();
+    } else if (apActive()) {
+        row = (millis() / 3000) % 2 ? String(apSsid) : WiFi.softAPIP().toString();
+    } else if (WiFi.status() == WL_CONNECTED) {
+        row = WiFi.localIP().toString();
     } else {
-        oled.print("WiFi: подключение");
+        row = "нет сети";
+    }
+    oled.setCursor(max(0, (64 - (int)oled.getUTF8Width(row.c_str())) / 2), 24);  // long text: cut on the right
+    oled.print(row);
+
+    // WiFi: "AP", or three bars filled by signal strength.
+    if (apActive()) {
+        oled.setCursor(0, 31);
+        oled.print("AP");
+    } else {
+        int rssi = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : -200;
+        int bars = rssi > -60 ? 3 : rssi > -72 ? 2 : rssi > -85 ? 1 : 0;
+        for (int i = 0; i < 3; i++) {
+            int h = 2 + 2 * i;
+            if (i < bars) {
+                oled.drawBox(i * 3, 32 - h, 2, h);
+            } else {
+                oled.drawPixel(i * 3, 31);
+            }
+        }
     }
 
-    oled.setFont(u8g2_font_5x8_t_cyrillic);
-    oled.setCursor(0, 23);
-    oled.print(status);
-    oled.setCursor(0, 31);
-    oled.print(lastEvent);
+    if (env.type != Sensor::None && !isnan(env.tempC)) {
+        char t[16];
+        if (isnan(env.humidity)) {
+            snprintf(t, sizeof(t), "%dC", (int)lroundf(env.tempC));
+        } else {
+            snprintf(t, sizeof(t), "%dC %d%%", (int)lroundf(env.tempC), (int)lroundf(env.humidity));
+        }
+        oled.setCursor((64 - oled.getStrWidth(t)) / 2, 31);
+        oled.print(t);
+    }
+
+    int q = queuedCount();
+    if (current || q) {
+        char t[8];
+        snprintf(t, sizeof(t), current ? "TX" : "Q%d", q);
+        oled.setCursor(64 - oled.getStrWidth(t), 31);
+        oled.print(t);
+    }
     oled.sendBuffer();
 }
 
@@ -440,6 +624,16 @@ void setNet(Net n) {
 
 void startSta() {
     lastStaTry = millis();
+    if (cfg.staticIp) {
+        IPAddress ip, gw, mask, dns;
+        ip.fromString(cfg.ip);
+        gw.fromString(cfg.gateway);
+        mask.fromString(cfg.netmask);
+        if (!dns.fromString(cfg.dns)) dns = gw;
+        WiFi.config(ip, gw, mask, dns);
+    } else {
+        WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);  // back to DHCP
+    }
     WiFi.setAutoReconnect(true);
     WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
 }
@@ -520,7 +714,13 @@ void netLoop() {
 
     if (reconnectRequested) {
         reconnectRequested = false;
-        if (cfg.wifiSsid.isEmpty()) {
+        if (ipOnlyChange && !apActive() && !cfg.wifiSsid.isEmpty()) {
+            // Same network, new addressing: no need for the open AP. If the
+            // new IP does not work, Connecting falls back to the AP in 30 s.
+            WiFi.disconnect(false, false);
+            startSta();
+            setNet(Net::Connecting);
+        } else if (cfg.wifiSsid.isEmpty()) {
             enterApMode();
         } else {
             if (!apActive()) startAp();  // keep a way back if the new password is wrong
@@ -529,8 +729,9 @@ void netLoop() {
         }
     }
 
-    // Hold PRG for 3 s to open the AP, 10 s to also clear a forgotten
-    // token. (Holding it at power-on would enter the ESP32 ROM bootloader.)
+    // Hold PRG for 3 s to open the AP, 10 s to also clear a forgotten token
+    // and a wrong static IP. (Holding it at power-on would enter the ESP32
+    // ROM bootloader.)
     static uint32_t prgDown = 0;
     static bool tokenCleared = false;
     if (digitalRead(kPrgButton) == LOW) {
@@ -540,9 +741,10 @@ void netLoop() {
             tokenCleared = true;
             cfg.apiToken = "";
             prefs.remove("api_token");
-            snprintf(status, sizeof(status), "токен сброшен");
-            Serial.println("API token cleared");
-            // The AP screen has no status row; confirm with three flashes.
+            cfg.staticIp = false;
+            prefs.putBool("static_ip", false);
+            setStatus("сброс: DHCP, токен");
+            // Also confirm with three flashes, in case the screen is off.
             for (int i = 0; i < 3; i++) {
                 digitalWrite(kLed, HIGH);
                 delay(150);
@@ -569,40 +771,82 @@ uint8_t readChipId(TwoWire& w, uint8_t addr) {
     return w.read();
 }
 
-// Looks for a BME280 at 0x76/0x77 on the sensor bus, then on the OLED bus.
+struct I2cBus {
+    TwoWire* wire;
+    const char* name;
+};
+I2cBus i2cBuses[] = {{&Wire1, "GPIO2/3"}, {&Wire, "OLED 17/18"}};
+
+// Looks for a BME280 or BMP280 at 0x76/0x77 on the sensor bus, then on the
+// OLED bus.
 void probeSensor() {
-    struct Bus {
-        TwoWire* wire;
-        const char* name;
-    } buses[] = {{&Wire1, "GPIO2/3"}, {&Wire, "OLED 17/18"}};
-    for (auto& b : buses) {
+    for (auto& b : i2cBuses) {
         for (uint8_t addr : {0x76, 0x77}) {
             uint8_t id = readChipId(*b.wire, addr);
             if (!id) continue;
-            env.chipId = id;
             env.addr = addr;
             env.bus = b.name;
+            // Forced mode: one measurement per read, so the chip does not
+            // warm itself up between readings.
             if (id == 0x60 && bme.begin(addr, b.wire)) {
-                // Forced mode: one measurement per read, so the chip does not
-                // warm itself up between readings.
                 bme.setSampling(Adafruit_BME280::MODE_FORCED, Adafruit_BME280::SAMPLING_X1,
                                 Adafruit_BME280::SAMPLING_X1, Adafruit_BME280::SAMPLING_X1,
                                 Adafruit_BME280::FILTER_OFF);
-                env.present = true;
+                env.type = Sensor::Bme280;
+            } else if (id >= 0x56 && id <= 0x58) {  // 0x56/0x57 are BMP280 samples
+                bmp = new Adafruit_BMP280(b.wire);
+                if (bmp->begin(addr, id)) {
+                    bmp->setSampling(Adafruit_BMP280::MODE_FORCED, Adafruit_BMP280::SAMPLING_X1,
+                                     Adafruit_BMP280::SAMPLING_X1, Adafruit_BMP280::FILTER_OFF);
+                    env.type = Sensor::Bmp280;
+                }
             }
-            Serial.printf("sensor 0x%02X at 0x%02X on %s%s\n", id, addr, b.name,
-                          env.present ? "" : " (not a BME280, ignored)");
+            Serial.printf("sensor 0x%02X at 0x%02X on %s: %s\n", id, addr, b.name,
+                          env.type == Sensor::Bme280 ? "BME280" : env.type == Sensor::Bmp280 ? "BMP280" : "unknown");
             return;
         }
     }
-    Serial.println("no BME280 found");
+    Serial.println("no BME280/BMP280 found");
+}
+
+// DS3231 at 0x68. If it kept time, the system clock starts from it.
+void probeRtc() {
+    for (auto& b : i2cBuses) {
+        if (!rtc.begin(b.wire)) continue;
+        rtcInfo.present = true;
+        rtcInfo.bus = b.name;
+        if (rtc.lostPower()) {
+            Serial.printf("DS3231 on %s lost power; waiting for NTP or the browser\n", b.name);
+            return;
+        }
+        // Wait for the seconds register to tick so the system clock starts
+        // on a second boundary rather than up to a second behind.
+        uint32_t t0 = rtc.now().unixtime(), t = t0;
+        for (uint32_t start = millis(); t == t0 && millis() - start < 1100; t = rtc.now().unixtime()) delay(5);
+        if (t > 1700000000UL) {  // kept in UTC
+            struct timeval tv = {(time_t)t, 0};
+            settimeofday(&tv, nullptr);
+            timeSource = "rtc";
+        }
+        Serial.printf("DS3231 on %s, time %lu\n", b.name, (unsigned long)t);
+        return;
+    }
 }
 
 bool readSensor() {
-    if (!env.present || !bme.takeForcedMeasurement()) return false;
-    env.tempC = bme.readTemperature();
-    env.humidity = bme.readHumidity();
-    env.pressureHpa = bme.readPressure() / 100.0f;
+    if (env.type == Sensor::Bme280) {
+        if (!bme.takeForcedMeasurement()) return false;
+        env.tempC = bme.readTemperature();
+        env.humidity = bme.readHumidity();
+        env.pressureHpa = bme.readPressure() / 100.0f;
+    } else if (env.type == Sensor::Bmp280) {
+        if (!bmp->takeForcedMeasurement()) return false;
+        env.tempC = bmp->readTemperature();
+        env.humidity = NAN;
+        env.pressureHpa = bmp->readPressure() / 100.0f;
+    } else {
+        return false;
+    }
     return !isnan(env.tempC) && !isnan(env.pressureHpa);
 }
 
@@ -651,8 +895,7 @@ void sendTime() {
     pager::put16(pkt.payload + 6, ms % 1000);
     radioSend(pkt);
 
-    snprintf(lastEvent, sizeof(lastEvent), "время>%04X", timeReply.dst);
-    Serial.println(lastEvent);
+    setStatus("время > %04X", timeReply.dst);
     draw();
     listen();
 }
@@ -689,16 +932,62 @@ void transmit(Outgoing& m) {
 
     m.state = State::Sending;
     m.tries++;
+    if (m.tries == 1) messageChanged(m);
     // Pagers ACK a broadcast in random slots, so wait for the last slot.
     // Jitter keeps two colliding senders from colliding again on every retry.
     uint32_t slot = pager::ackSlotMs(radio);
     uint32_t wait = slot + kAckMarginMs + esp_random() % 1500;
     if (m.dst == pager::kBroadcast) wait += (pager::kBroadcastAckSlots - 1) * slot;
     m.deadline = millis() + wait;
-    snprintf(status, sizeof(status), "#%03u TX %d/%d", m.seq % 1000, m.tries, kMaxTries);
-    Serial.println(status);
+    setStatus("#%03u отправка %d/%d", m.seq % 1000, m.tries, kMaxTries);
     draw();
     listen();
+}
+
+void saveMessages() {
+    JsonDocument doc;
+    doc["last_seq"] = txSeq;
+    JsonArray arr = doc["messages"].to<JsonArray>();
+    for (auto& m : msgLog) {
+        if (m.state == State::Empty) continue;
+        JsonObject o = arr.add<JsonObject>();
+        o["seq"] = m.seq;
+        o["dst"] = m.dst;
+        o["state"] = (int)m.state;
+        o["tries"] = m.tries;
+        o["ack_from"] = m.ackFrom;
+        o["rssi"] = m.rssi;
+        o["created"] = m.created;
+        o["text"] = m.text;
+    }
+    if (!writeJsonFile(kMessagesFile, doc)) Serial.println("messages: save failed");
+    messagesDirty = messagesUrgent = false;
+    lastMessagesSave = millis();
+}
+
+// Restores the log after a reboot. Messages that were queued or on air go
+// back to the queue and are sent again; numbering continues where it was.
+bool loadMessages() {
+    JsonDocument doc;
+    if (!readJsonFile(kMessagesFile, doc)) return false;
+    txSeq = doc["last_seq"] | 0;
+    for (JsonObject o : doc["messages"].as<JsonArray>()) {
+        uint16_t seq = o["seq"] | 0;
+        if (!seq) continue;
+        Outgoing& m = msgLog[seq % kLogSize];
+        m = Outgoing{};
+        m.seq = seq;
+        m.dst = o["dst"] | pager::kBroadcast;
+        int st = o["state"] | 0;
+        m.state = st >= (int)State::Queued && st <= (int)State::Failed ? (State)st : State::Failed;
+        if (m.state == State::Sending) m.state = State::Queued;
+        m.tries = m.state == State::Queued ? 0 : (int)(o["tries"] | 0);
+        m.ackFrom = o["ack_from"] | 0;
+        m.rssi = o["rssi"] | 0;
+        m.created = o["created"] | 0;
+        copyUtf8(m.text, sizeof(m.text), o["text"] | "");
+    }
+    return true;
 }
 
 // Returns the seq, or 0 when the queue is full.
@@ -713,7 +1002,10 @@ uint16_t enqueue(uint16_t dst, const char* text) {
     m.state = State::Queued;
     m.seq = seq;
     m.dst = dst;
+    m.created = nowUnix();
     copyUtf8(m.text, sizeof(m.text), text);
+    messageChanged(m);
+    messagesUrgent = true;  // a queued message must survive a power cut
     return seq;
 }
 
@@ -727,6 +1019,125 @@ void startNext() {
         current = next;
         transmit(*current);
     }
+}
+
+// ---- MQTT ----
+
+String baseDisplayName() {
+    if (!cfg.baseName.isEmpty()) return cfg.baseName;
+    char buf[16];
+    snprintf(buf, sizeof(buf), "База %04X", myId);
+    return buf;
+}
+
+String mqttTopic(const char* sub) {
+    String prefix = cfg.mqttTopic;
+    if (prefix.isEmpty()) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "pager/%04X", myId);
+        prefix = buf;
+    }
+    return prefix + "/" + sub;
+}
+
+void mqttPublishJson(const char* sub, JsonDocument& doc, bool retain) {
+    if (!mqtt.connected()) return;
+    String out;
+    serializeJson(doc, out);
+    mqtt.publish(mqttTopic(sub).c_str(), out.c_str(), retain);
+}
+
+void messageJson(JsonObject o, const Outgoing& m);  // shared with /api/messages
+
+void mqttPublishMessage(const Outgoing& m) {
+    if (!mqtt.connected()) return;
+    JsonDocument doc;
+    messageJson(doc.to<JsonObject>(), m);
+    mqttPublishJson("message", doc, false);
+}
+
+void mqttPublishEnv() {
+    if (!mqtt.connected() || isnan(env.tempC)) return;
+    JsonDocument doc;
+    doc["temp_c"] = round(env.tempC * 10) / 10;
+    if (!isnan(env.humidity)) doc["humidity"] = round(env.humidity * 10) / 10;
+    doc["pressure_hpa"] = round(env.pressureHpa * 10) / 10;
+    mqttPublishJson("env", doc, true);
+}
+
+void pagersJson(JsonArray arr);  // shared with /api/pagers
+
+void mqttPublishPagers() {
+    if (!mqtt.connected()) return;
+    JsonDocument doc;
+    pagersJson(doc.to<JsonArray>());
+    mqttPublishJson("pagers", doc, true);
+}
+
+void mqttPublishInfo() {
+    JsonDocument doc;
+    char id[8];
+    snprintf(id, sizeof(id), "%04X", myId);
+    doc["name"] = baseDisplayName();
+    doc["id"] = id;
+    doc["ip"] = WiFi.localIP().toString();
+    doc["freq_mhz"] = pager::freqMHz(cfg.freqKHz);
+    doc["mode"] = cfg.mode;
+    mqttPublishJson("info", doc, true);
+}
+
+// <prefix>/send: JSON like /api/send, or plain text for all pagers.
+void onMqttMessage(char* topic, byte* payload, unsigned int len) {
+    if (mqttTopic("send") != topic) return;
+    String raw((const char*)payload, len);
+    JsonDocument req, res;
+    String text = raw, to;
+    if (!deserializeJson(req, raw) && req.is<JsonObject>()) {
+        text = req["text"] | "";
+        to = req["to"] | "";
+    }
+    uint16_t dst = pager::kBroadcast;
+    if (text.isEmpty()) {
+        res["error"] = "text is required";
+    } else if (!to.isEmpty() && resolvePager(to.c_str(), dst) != Resolve::Ok) {
+        res["error"] = "unknown pager, or it has not reported in yet";
+    } else if (uint16_t seq = enqueue(dst, text.c_str())) {
+        res["seq"] = seq;
+    } else {
+        res["error"] = "queue full";
+    }
+    mqttPublishJson("send/result", res, false);
+}
+
+// Connects when WiFi is up and a broker is set.
+// NOTE: connect() blocks for 3-5 s when the broker is unreachable and the
+// radio loop waits meanwhile (packets stay in the radio FIFO); the backoff
+// keeps that rare.
+void mqttLoop() {
+    if (cfg.mqttHost.isEmpty() || WiFi.status() != WL_CONNECTED) {
+        if (mqtt.connected()) mqtt.disconnect();
+        return;
+    }
+    if (!mqtt.connected() && (millis() - mqttLastTry > mqttRetryMs || !mqttLastTry)) {
+        mqttLastTry = millis() | 1;
+        mqtt.setServer(cfg.mqttHost.c_str(), cfg.mqttPort);
+        String status = mqttTopic("status");
+        bool ok = mqtt.connect(apSsid, cfg.mqttUser.isEmpty() ? nullptr : cfg.mqttUser.c_str(),
+                               cfg.mqttPass.isEmpty() ? nullptr : cfg.mqttPass.c_str(), status.c_str(), 0, true,
+                               "offline");
+        mqttRetryMs = ok ? kMqttRetryMinMs : min(mqttRetryMs * 2, kMqttRetryMaxMs);
+        if (ok) {
+            mqtt.publish(status.c_str(), "online", true);
+            mqttPublishInfo();
+            mqttPublishPagers();
+            mqttPublishEnv();
+            mqtt.subscribe(mqttTopic("send").c_str());
+            Serial.printf("MQTT connected to %s\n", cfg.mqttHost.c_str());
+        } else {
+            Serial.printf("MQTT connect to %s failed: %d\n", cfg.mqttHost.c_str(), mqtt.state());
+        }
+    }
+    mqtt.loop();
 }
 
 void handlePacket() {
@@ -761,27 +1172,27 @@ void handlePacket() {
     }
     switch (pkt.type) {
         case pager::Type::Ack:
-            copyUtf8(lastEvent, 13, who);  // 12 bytes: one OLED row
             if (m && (m->state == State::Sending || m->state == State::Failed)) {
                 // NOTE: a broadcast stops retrying on the first ACK from any pager
                 m->state = State::Delivered;
+                messageChanged(*m);
                 m->ackFrom = pkt.src;
                 m->rssi = rssi;
                 if (m == current) {
                     if (m->dst == pager::kBroadcast) holdUntil = m->deadline;
                     current = nullptr;
                 }
-                snprintf(status, sizeof(status), "#%03u доставл", pkt.seq % 1000);
+                setStatus("%s: доставлено", who);
             }
             break;
         case pager::Type::Read:
-            copyUtf8(lastEvent, 13, who);
             if (m) {
                 m->state = State::Read;
+                messageChanged(*m);
                 m->ackFrom = pkt.src;
                 m->rssi = rssi;
                 if (m == current) current = nullptr;
-                snprintf(status, sizeof(status), "#%03u прочит", pkt.seq % 1000);
+                setStatus("%s: прочитано", who);
             }
             break;
         default:
@@ -798,8 +1209,8 @@ void checkTimeout() {
         transmit(*current);
     } else {
         current->state = State::Failed;
-        snprintf(status, sizeof(status), "#%03u нет отв", current->seq % 1000);
-        Serial.println(status);
+        messageChanged(*current);
+        setStatus("#%03u нет ответа", current->seq % 1000);
         current = nullptr;
         draw();
     }
@@ -816,7 +1227,7 @@ void runScan() {
         scanChannelNow = ch;
         ScanResult& r = scanResults[ch];
         r = ScanResult{};
-        snprintf(status, sizeof(status), "скан %d/%d", ch + 1, kScanCount);
+        setStatus("скан %d/%d", ch + 1, kScanCount);
         draw();
 
         radio.standby();
@@ -850,7 +1261,7 @@ void runScan() {
     radio.standby();
     pager::configureRadio(radio, cfg.freqKHz, cfg.mode, cfg.power);
     radioIrq = false;
-    snprintf(status, sizeof(status), "скан готов");
+    setStatus("скан готов");
     draw();
     listen();
 }
@@ -904,7 +1315,7 @@ void apiSend() {
     if (!to.isNull() && !(to.is<const char*>() && !*to.as<const char*>())) {
         if (!to.is<const char*>()) return sendError(400, "to must be a string");
         Resolve r = resolvePager(to.as<const char*>(), dst);
-        if (r == Resolve::Ambiguous) return sendError(409, "several pagers have this name; use the hex ID");
+        if (r == Resolve::Waiting) return sendError(409, "this pager has not reported in yet; flash its firmware and wait for it");
         if (r == Resolve::Unknown) return sendError(400, "to must be a known pager name or a hex ID like 1A2B");
     }
 
@@ -924,6 +1335,23 @@ void putPager(JsonObject o, const char* idKey, const char* nameKey, uint16_t id)
     if (const char* name = pagerName(id)) o[nameKey] = name;
 }
 
+void messageJson(JsonObject o, const Outgoing& m) {
+    o["seq"] = m.seq;
+    if (m.dst == pager::kBroadcast) {
+        o["to"] = "all";
+    } else {
+        putPager(o, "to", "to_name", m.dst);
+    }
+    o["text"] = m.text;
+    if (m.created) o["created"] = m.created;
+    o["state"] = stateName(m.state);
+    o["tries"] = m.tries;
+    if (m.ackFrom) {
+        putPager(o, "from_pager", "from_name", m.ackFrom);
+        o["rssi"] = m.rssi;
+    }
+}
+
 void apiMessages() {
     if (!authorized()) return;
     JsonDocument doc;
@@ -931,39 +1359,84 @@ void apiMessages() {
     // Newest first
     for (int i = 0; i < kLogSize; i++) {
         Outgoing* m = findBySeq(txSeq - i);
-        if (!m) continue;
-        JsonObject o = arr.add<JsonObject>();
-        o["seq"] = m->seq;
-        if (m->dst == pager::kBroadcast) {
-            o["to"] = "all";
-        } else {
-            putPager(o, "to", "to_name", m->dst);
-        }
-        o["text"] = m->text;
-        o["state"] = stateName(m->state);
-        o["tries"] = m->tries;
-        if (m->ackFrom) {
-            putPager(o, "from_pager", "from_name", m->ackFrom);
-            o["rssi"] = m->rssi;
-        }
+        if (m) messageJson(arr.add<JsonObject>(), *m);
     }
     sendJson(200, doc);
+}
+
+void pagersJson(JsonArray arr) {
+    for (auto& p : pagers) {
+        if (!p.used) continue;
+        JsonObject o = arr.add<JsonObject>();
+        if (p.id) {
+            char hex[8];
+            snprintf(hex, sizeof(hex), "%04X", p.id);
+            o["id"] = hex;
+        }
+        o["name"] = p.name;
+        if (p.reported[0] && strcmp(p.reported, p.name) != 0) o["reported"] = p.reported;
+        if (p.seen) {
+            o["rssi"] = p.rssi;
+            o["seen_s_ago"] = (millis() - p.lastSeenMs) / 1000;
+        }
+        if (p.lastSeen) o["last_seen"] = p.lastSeen;
+    }
 }
 
 void apiPagers() {
     if (!authorized()) return;
     JsonDocument doc;
-    JsonArray arr = doc.to<JsonArray>();
-    for (auto& p : pagers) {
-        if (!p.id) continue;
-        JsonObject o = arr.add<JsonObject>();
-        putPager(o, "id", "name", p.id);
-        if (p.seen) {
-            o["rssi"] = p.rssi;
-            o["seen_s_ago"] = (millis() - p.lastSeenMs) / 1000;
-        }
-    }
+    pagersJson(doc.to<JsonArray>());
     sendJson(200, doc);
+}
+
+void apiPagersPost() {
+    if (!authorized()) return;
+    JsonDocument req;
+    if (!readJsonBody(req)) return;
+    String action = req["action"] | "";
+    const char* name = req["name"] | "";
+    const char* idStr = req["id"] | "";
+
+    PagerInfo* target = nullptr;
+    if (*idStr) {
+        uint16_t id = strtoul(idStr, nullptr, 16);
+        target = findPager(id);
+        if (!target) return sendError(404, "no pager with this ID");
+    } else if (action != "add" && *name) {
+        target = findPagerByName(name);
+        if (!target) return sendError(404, "no pager with this name");
+    }
+
+    if (action == "add") {
+        // Registering the same name again (firmware downloaded twice) is fine.
+        PagerInfo* existing = findPagerByName(name);
+        if (!existing) {
+            if (const char* err = checkPagerName(name, nullptr)) return sendError(400, err);
+            PagerInfo* p = allocPager();
+            p->used = true;
+            copyUtf8(p->name, sizeof(p->name), name);
+        }
+    } else if (action == "rename") {
+        if (!target) return sendError(400, "id is required");
+        const char* newName = req["new_name"] | name;
+        if (const char* err = checkPagerName(newName, target)) return sendError(400, err);
+        copyUtf8(target->name, sizeof(target->name), newName);
+    } else if (action == "delete") {
+        if (!target) return sendError(400, "id or name is required");
+        // Deleting needs the name (or ID) typed again, so a stray click or
+        // request cannot drop a pager.
+        char hex[8];
+        snprintf(hex, sizeof(hex), "%04X", target->id);
+        const char* confirm = req["confirm"] | "";
+        bool ok = target->name[0] ? strcmp(confirm, target->name) == 0 : strcasecmp(confirm, hex) == 0;
+        if (!ok) return sendError(409, "confirm must repeat the pager name (or ID if it has no name)");
+        *target = PagerInfo{};
+    } else {
+        return sendError(400, "action must be add, rename or delete");
+    }
+    savePagers();
+    apiPagers();
 }
 
 void apiStatus() {
@@ -972,8 +1445,12 @@ void apiStatus() {
     char id[8];
     snprintf(id, sizeof(id), "%04X", myId);
     doc["id"] = id;
+    doc["name"] = baseDisplayName();
     doc["ip"] = WiFi.localIP().toString();
     doc["wifi_rssi"] = WiFi.RSSI();
+    doc["firmware_built"] = __DATE__ " " __TIME__;
+    doc["pager_firmware_bytes"] = (uint32_t)(pagerUf2End - pagerUf2Start);
+    doc["mqtt_connected"] = mqtt.connected();
     doc["queued"] = queuedCount();
     doc["uptime_s"] = millis() / 1000;
     doc["freq_mhz"] = pager::freqMHz(cfg.freqKHz);
@@ -981,20 +1458,18 @@ void apiStatus() {
     doc["mode"] = cfg.mode;
     doc["mode_name"] = pager::modeName(cfg.mode);
     JsonObject s = doc["sensor"].to<JsonObject>();
-    if (env.present) {
-        s["type"] = "BME280";
+    s["type"] = env.type == Sensor::Bme280 ? "BME280" : env.type == Sensor::Bmp280 ? "BMP280" : "none";
+    if (env.type != Sensor::None) {
         s["bus"] = env.bus;
         if (!isnan(env.tempC)) {
             s["temp_c"] = round(env.tempC * 10) / 10;
-            s["humidity"] = round(env.humidity * 10) / 10;
+            if (!isnan(env.humidity)) s["humidity"] = round(env.humidity * 10) / 10;
             s["pressure_hpa"] = round(env.pressureHpa * 10) / 10;
         }
-    } else if (env.chipId == 0x58) {
-        s["type"] = "BMP280";
-        s["error"] = "BMP280 has no humidity sensor and is not supported";
-    } else {
-        s["type"] = "none";
     }
+    JsonObject r = doc["rtc"].to<JsonObject>();
+    r["present"] = rtcInfo.present;
+    if (rtcInfo.present) r["bus"] = rtcInfo.bus;
     if (timeValid()) {
         time_t now = time(nullptr);
         struct tm lt;
@@ -1021,6 +1496,7 @@ void apiTime() {
     struct timeval tv = {(time_t)(ms / 1000), (suseconds_t)((ms % 1000) * 1000)};
     settimeofday(&tv, nullptr);
     timeSource = "browser";
+    rtcNeedsWrite = true;
     draw();
     apiStatus();
 }
@@ -1032,6 +1508,18 @@ void settingsJson(JsonDocument& doc) {
     doc["wifi_connected"] = WiFi.status() == WL_CONNECTED;
     doc["ip"] = WiFi.localIP().toString();
     doc["ap_ssid"] = apSsid;
+    doc["base_name"] = cfg.baseName;
+    doc["mqtt_host"] = cfg.mqttHost;
+    doc["mqtt_port"] = cfg.mqttPort;
+    doc["mqtt_user"] = cfg.mqttUser;
+    doc["mqtt_pass_set"] = !cfg.mqttPass.isEmpty();
+    doc["mqtt_topic"] = cfg.mqttTopic;
+    doc["mqtt_connected"] = mqtt.connected();
+    doc["ip_mode"] = cfg.staticIp ? "static" : "dhcp";
+    doc["static_ip"] = cfg.ip;
+    doc["gateway"] = cfg.gateway;
+    doc["netmask"] = cfg.netmask;
+    doc["dns"] = cfg.dns;
     char freq[12];
     snprintf(freq, sizeof(freq), "%lu.%03lu", (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000));
     doc["freq"] = freq;  // string, so "869.525" does not come back as 869.5250000001
@@ -1062,27 +1550,30 @@ void apiSettingsGet() {
     sendJson(200, doc);
 }
 
-// Validates everything first, then saves and applies, so a bad field
-// changes nothing.
-void apiSettingsPost() {
-    if (!authorized()) return;
-    JsonDocument req;
-    if (!readJsonBody(req)) return;
+int settingsError(const char*& err, int code, const char* msg) {
+    err = msg;
+    return code;
+}
 
-    JsonVariant fq = req["freq"];
-    JsonVariant md = req["mode"];
-    JsonVariant pw = req["power"];
-    JsonVariant k = req["key"];
+// Validates everything first, then saves and applies, so a bad field changes
+// nothing. Used by POST /api/settings and by config import. Returns an HTTP
+// status; on failure err says why.
+int applySettings(JsonObjectConst req, const char*& err) {
+
+    JsonVariantConst fq = req["freq"];
+    JsonVariantConst md = req["mode"];
+    JsonVariantConst pw = req["power"];
+    JsonVariantConst k = req["key"];
     // The scan serves HTTP between measurements; retuning now would spoil it.
     if ((!fq.isNull() || !md.isNull() || !pw.isNull() || !k.isNull()) &&
         (scanState == ScanState::Queued || scanState == ScanState::Running)) {
-        return sendError(409, "frequency scan in progress");
+        return settingsError(err, 409, "frequency scan in progress");
     }
     if (!md.isNull() && (!md.is<int>() || md.as<int>() < 0 || md.as<int>() >= pager::kModeCount)) {
-        return sendError(400, "mode must be 0..3");
+        return settingsError(err, 400, "mode must be 0..3");
     }
     if (!pw.isNull() && (!pw.is<int>() || !pager::validPower(pw.as<int>()))) {
-        return sendError(400, "power must be -9..22 dBm");
+        return settingsError(err, 400, "power must be -9..22 dBm");
     }
     uint32_t freqKHz = cfg.freqKHz;
     if (!fq.isNull()) {
@@ -1096,25 +1587,25 @@ void apiSettingsPost() {
             buf[0] = 0;
         }
         if (!pager::parseFreqMHz(buf, freqKHz) || !pager::validFreq(freqKHz)) {
-            return sendError(400, "freq must be in MHz within 863.063..869.937");
+            return settingsError(err, 400, "freq must be in MHz within 863.063..869.937");
         }
     }
     uint8_t key[pager::kKeyLen];
     if (!k.isNull()) {
-        if (!k.is<const char*>()) return sendError(400, "key must be a string");
+        if (!k.is<const char*>()) return settingsError(err, 400, "key must be a string");
         const char* s = k.as<const char*>();
-        if (*s && !pager::parseKey(s, key)) return sendError(400, "key must be 32 hex digits, or empty for the default key");
+        if (*s && !pager::parseKey(s, key)) return settingsError(err, 400, "key must be 32 hex digits, or empty for the default key");
     }
     for (const char* f : {"wifi_ssid", "wifi_pass", "hostname", "timezone", "api_token"}) {
-        if (!req[f].isNull() && !req[f].is<const char*>()) return sendError(400, "text fields must be strings");
+        if (!req[f].isNull() && !req[f].is<const char*>()) return settingsError(err, 400, "text fields must be strings");
     }
     if (req["wifi_ssid"].is<const char*>() && strlen(req["wifi_ssid"].as<const char*>()) > 32) {
-        return sendError(400, "wifi_ssid is longer than 32 bytes");
+        return settingsError(err, 400, "wifi_ssid is longer than 32 bytes");
     }
     if (req["wifi_pass"].is<const char*>()) {
         size_t n = strlen(req["wifi_pass"].as<const char*>());
         if (n && (n < 8 || n > 64)) {
-            return sendError(400, "wifi_pass must be 8..63 characters (or a 64-hex PSK), or empty for an open network");
+            return settingsError(err, 400, "wifi_pass must be 8..63 characters (or a 64-hex PSK), or empty for an open network");
         }
     }
     if (req["hostname"].is<const char*>()) {
@@ -1122,17 +1613,85 @@ void apiSettingsPost() {
         size_t n = strlen(h);
         bool ok = n > 0 && n <= 32 && h[0] != '-' && h[n - 1] != '-';
         for (size_t i = 0; ok && i < n; i++) ok = isalnum((unsigned char)h[i]) || h[i] == '-';
-        if (!ok) return sendError(400, "hostname: 1..32 of a-z, 0-9, -, not starting or ending with -");
+        if (!ok) return settingsError(err, 400, "hostname: 1..32 of a-z, 0-9, -, not starting or ending with -");
     }
     if (req["timezone"].is<const char*>()) {
         size_t n = strlen(req["timezone"].as<const char*>());
-        if (n == 0 || n > 64) return sendError(400, "timezone must be 1..64 characters");
+        if (n == 0 || n > 64) return settingsError(err, 400, "timezone must be 1..64 characters");
     }
     if (req["api_token"].is<const char*>() && strlen(req["api_token"].as<const char*>()) > 64) {
-        return sendError(400, "api_token is longer than 64 characters");
+        return settingsError(err, 400, "api_token is longer than 64 characters");
+    }
+
+    for (const char* f : {"base_name", "mqtt_host", "mqtt_user", "mqtt_pass", "mqtt_topic"}) {
+        if (!req[f].isNull() && !req[f].is<const char*>()) return settingsError(err, 400, "text fields must be strings");
+    }
+    if (req["base_name"].is<const char*>() && strlen(req["base_name"].as<const char*>()) > 32) {
+        return settingsError(err, 400, "base_name is longer than 32 bytes");
+    }
+    if (!req["mqtt_port"].isNull() && (!req["mqtt_port"].is<int>() || req["mqtt_port"].as<int>() < 1 ||
+                                       req["mqtt_port"].as<int>() > 65535)) {
+        return settingsError(err, 400, "mqtt_port must be 1..65535");
+    }
+    if (req["mqtt_topic"].is<const char*>()) {
+        const char* t = req["mqtt_topic"].as<const char*>();
+        if (strlen(t) > 64 || strpbrk(t, "#+")) return settingsError(err, 400, "mqtt_topic: up to 64 characters, no # or +");
+    }
+    for (const char* f : {"mqtt_host", "mqtt_user", "mqtt_pass"}) {
+        if (req[f].is<const char*>() && strlen(req[f].as<const char*>()) > 64) {
+            return settingsError(err, 400, "mqtt fields are limited to 64 characters");
+        }
+    }
+
+    // Static IP: validate the resulting combination, not just the sent fields.
+    bool ipFields = false;
+    for (const char* f : {"ip_mode", "ip", "gateway", "netmask", "dns"}) {
+        if (req[f].isNull()) continue;
+        if (!req[f].is<const char*>()) return settingsError(err, 400, "ip fields must be strings");
+        ipFields = true;
+    }
+    bool newStatic = cfg.staticIp;
+    String newIp = cfg.ip, newGw = cfg.gateway, newMask = cfg.netmask, newDns = cfg.dns;
+    if (ipFields) {
+        if (req["ip_mode"].is<const char*>()) {
+            String m = req["ip_mode"].as<const char*>();
+            if (m != "dhcp" && m != "static") return settingsError(err, 400, "ip_mode must be dhcp or static");
+            newStatic = m == "static";
+        }
+        if (req["ip"].is<const char*>()) newIp = req["ip"].as<const char*>();
+        if (req["gateway"].is<const char*>()) newGw = req["gateway"].as<const char*>();
+        if (req["netmask"].is<const char*>()) newMask = req["netmask"].as<const char*>();
+        if (req["dns"].is<const char*>()) newDns = req["dns"].as<const char*>();
+        if (newStatic) {
+            IPAddress a;
+            if (!a.fromString(newIp) || !a.fromString(newGw) || !a.fromString(newMask)) {
+                return settingsError(err, 400, "static IP needs valid ip, gateway and netmask");
+            }
+            if (!newDns.isEmpty() && !a.fromString(newDns)) return settingsError(err, 400, "dns is not an IP address");
+            IPAddress ip, gw, mask;
+            ip.fromString(newIp);
+            gw.fromString(newGw);
+            mask.fromString(newMask);
+            if (((uint32_t)ip & (uint32_t)mask) != ((uint32_t)gw & (uint32_t)mask) || ip == gw) {
+                return settingsError(err, 400, "ip and gateway must differ and be in the same subnet");
+            }
+        }
     }
 
     bool radioChanged = false, wifiChanged = false;
+    if (ipFields) {
+        cfg.staticIp = newStatic;
+        cfg.ip = newIp;
+        cfg.gateway = newGw;
+        cfg.netmask = newMask;
+        cfg.dns = newDns;
+        prefs.putBool("static_ip", cfg.staticIp);
+        prefs.putString("ip", cfg.ip);
+        prefs.putString("gateway", cfg.gateway);
+        prefs.putString("netmask", cfg.netmask);
+        prefs.putString("dns", cfg.dns);
+        wifiChanged = true;
+    }
     if (!fq.isNull()) {
         cfg.freqKHz = freqKHz;
         prefs.putUInt("freq_khz", cfg.freqKHz);
@@ -1183,15 +1742,51 @@ void apiSettingsPost() {
         cfg.apiToken = req["api_token"].as<const char*>();
         prefs.putString("api_token", cfg.apiToken);
     }
+    if (req["base_name"].is<const char*>()) {
+        cfg.baseName = req["base_name"].as<const char*>();
+        prefs.putString("base_name", cfg.baseName);
+    }
+    bool mqttChanged = false;
+    for (const char* f : {"mqtt_host", "mqtt_user", "mqtt_pass", "mqtt_topic"}) {
+        if (!req[f].is<const char*>()) continue;
+        String v = req[f].as<const char*>();
+        String& dst = !strcmp(f, "mqtt_host") ? cfg.mqttHost : !strcmp(f, "mqtt_user") ? cfg.mqttUser
+                      : !strcmp(f, "mqtt_pass") ? cfg.mqttPass : cfg.mqttTopic;
+        dst = v;
+        prefs.putString(f, v);
+        mqttChanged = true;
+    }
+    if (!req["mqtt_port"].isNull()) {
+        cfg.mqttPort = req["mqtt_port"].as<int>();
+        prefs.putInt("mqtt_port", cfg.mqttPort);
+        mqttChanged = true;
+    }
+    if (mqttChanged || req["base_name"].is<const char*>()) {
+        mqtt.disconnect();  // reconnect with the new settings (and republish info)
+        mqttLastTry = 0;
+        mqttRetryMs = kMqttRetryMinMs;
+    }
 
     if (radioChanged) {
         applyRadioConfig();
         listen();
-        snprintf(status, sizeof(status), "р%d %dдБм", cfg.mode, cfg.power);
+        setStatus("радио: р%d %d дБм", cfg.mode, cfg.power);
     }
-    if (wifiChanged) reconnectRequested = true;  // after this response is sent
+    if (wifiChanged) {
+        reconnectRequested = true;  // after this response is sent
+        ipOnlyChange = req["wifi_ssid"].isNull() && req["wifi_pass"].isNull();
+    }
     draw();
+    return 200;
+}
 
+void apiSettingsPost() {
+    if (!authorized()) return;
+    JsonDocument req;
+    if (!readJsonBody(req)) return;
+    const char* err = nullptr;
+    int code = applySettings(req.as<JsonObjectConst>(), err);
+    if (code != 200) return sendError(code, err);
     JsonDocument doc;
     settingsJson(doc);
     sendJson(200, doc);
@@ -1261,6 +1856,158 @@ void apiReboot() {
     rebootRequested = true;
 }
 
+// Everything needed to rebuild this base: settings (with WiFi password,
+// network key, API token and MQTT password) and the pager registry.
+void apiExport() {
+    if (!authorized()) return;
+    JsonDocument doc;
+    doc["format"] = "pager-base-config";
+    doc["version"] = 1;
+    JsonObject st = doc["settings"].to<JsonObject>();
+    st["base_name"] = cfg.baseName;
+    st["wifi_ssid"] = cfg.wifiSsid;
+    st["wifi_pass"] = cfg.wifiPass;
+    st["ip_mode"] = cfg.staticIp ? "static" : "dhcp";
+    st["ip"] = cfg.ip;
+    st["gateway"] = cfg.gateway;
+    st["netmask"] = cfg.netmask;
+    st["dns"] = cfg.dns;
+    char freq[12];
+    snprintf(freq, sizeof(freq), "%lu.%03lu", (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000));
+    st["freq"] = freq;
+    st["mode"] = cfg.mode;
+    st["power"] = cfg.power;
+    char key[2 * pager::kKeyLen + 1] = "";
+    if (cfg.keySet) pager::formatKey(cfg.key, key);
+    st["key"] = key;
+    st["hostname"] = cfg.hostname;
+    st["timezone"] = cfg.timezone;
+    st["api_token"] = cfg.apiToken;
+    st["mqtt_host"] = cfg.mqttHost;
+    st["mqtt_port"] = cfg.mqttPort;
+    st["mqtt_user"] = cfg.mqttUser;
+    st["mqtt_pass"] = cfg.mqttPass;
+    st["mqtt_topic"] = cfg.mqttTopic;
+    JsonArray arr = doc["pagers"].to<JsonArray>();
+    for (auto& p : pagers) {
+        if (!p.used) continue;
+        JsonObject o = arr.add<JsonObject>();
+        o["id"] = p.id;
+        o["name"] = p.name;
+    }
+    String name = cfg.hostname + "-config.json";
+    server.sendHeader("Content-Disposition", "attachment; filename=\"" + name + "\"");
+    sendJson(200, doc);
+}
+
+// Applies an export from this or another base. Settings go through the same
+// checks as /setup; the base reboots afterwards so everything takes effect.
+void apiImport() {
+    if (!authorized()) return;
+    JsonDocument req;
+    if (!readJsonBody(req)) return;
+    if (strcmp(req["format"] | "", "pager-base-config") != 0) return sendError(400, "not a pager base config file");
+    const char* err = nullptr;
+    int code = applySettings(req["settings"].as<JsonObjectConst>(), err);
+    if (code != 200) return sendError(code, err);
+    if (req["pagers"].is<JsonArrayConst>()) {
+        for (auto& p : pagers) p = PagerInfo{};
+        int i = 0;
+        for (JsonObjectConst o : req["pagers"].as<JsonArrayConst>()) {
+            if (i >= kMaxPagers) break;
+            const char* name = o["name"] | "";
+            uint16_t id = o["id"] | 0;
+            if (!id && !*name) continue;
+            PagerInfo& p = pagers[i++];
+            p.used = true;
+            p.id = id;
+            copyUtf8(p.name, sizeof(p.name), name);
+        }
+        savePagers();
+    }
+    server.send(202, "application/json", "{\"state\":\"imported, rebooting\"}");
+    rebootRequested = true;
+}
+
+// Settings text in the key=value format the pager parses (config.cpp).
+String pagerConfigText(const char* name) {
+    char buf[200], key[2 * pager::kKeyLen + 1] = "";
+    if (cfg.keySet) pager::formatKey(cfg.key, key);
+    snprintf(buf, sizeof(buf), "name=%s\nfreq=%lu.%03lu\npower=%d\nmode=%d\nkey=%s\n", name,
+             (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000), cfg.power, cfg.mode, key);
+    return buf;
+}
+
+// UF2 block: 32-byte header, 476 bytes of data (256 used), 4-byte end magic.
+constexpr size_t kUf2Block = 512;
+constexpr uint32_t kUf2Magic0 = 0x0A324655, kUf2Magic1 = 0x9E5D5157, kUf2MagicEnd = 0x0AB16F30;
+constexpr uint32_t kUf2FlagFamily = 0x00002000, kUf2FamilyNrf52840 = 0xADA52840;
+
+void putLe32(uint8_t* p, uint32_t v) {
+    for (int i = 0; i < 4; i++) p[i] = v >> (8 * i);
+}
+
+// Plain firmware, or with ?name= the firmware plus one more flash page that
+// carries the settings (pager_proto.h, kProvisionAddr). Every block's total
+// count is rewritten so the bootloader waits for the extra blocks.
+void servePagerFirmware() {
+    size_t len = pagerUf2End - pagerUf2Start;
+    if (!len || len % kUf2Block) return sendError(404, "pager firmware was not embedded in this build");
+    String name = server.arg("name");
+    if (name.isEmpty() && !server.hasArg("name")) {
+        server.sendHeader("Content-Disposition", "attachment; filename=\"meshpocket.uf2\"");
+        server.send_P(200, "application/octet-stream", (PGM_P)pagerUf2Start, len);
+        return;
+    }
+
+    if (!authorized()) return;  // the configured image holds the network key
+    name.trim();
+    PagerInfo* existing = findPagerByName(name.c_str());
+    if (!existing) {
+        if (const char* err = checkPagerName(name.c_str(), nullptr)) return sendError(400, err);
+        PagerInfo* p = allocPager();
+        p->used = true;
+        copyUtf8(p->name, sizeof(p->name), name.c_str());
+        savePagers();
+    }
+
+    static uint8_t page[pager::kProvisionPage];
+    memset(page, 0xFF, sizeof(page));
+    String text = pagerConfigText(name.c_str());
+    putLe32(page, pager::kProvisionMagic);
+    putLe32(page + 4, text.length());
+    putLe32(page + 8, pager::crc32((const uint8_t*)text.c_str(), text.length()));
+    memcpy(page + pager::kProvisionHeader, text.c_str(), text.length());
+
+    const uint32_t fwBlocks = len / kUf2Block;
+    const uint32_t extraBlocks = pager::kProvisionPage / 256;
+    const uint32_t total = fwBlocks + extraBlocks;
+    server.sendHeader("Content-Disposition", "attachment; filename=\"meshpocket-configured.uf2\"");
+    server.setContentLength(total * kUf2Block);
+    server.send(200, "application/octet-stream", "");
+
+    uint8_t block[kUf2Block];
+    for (uint32_t i = 0; i < fwBlocks; i++) {
+        memcpy(block, pagerUf2Start + i * kUf2Block, kUf2Block);
+        putLe32(block + 24, total);  // numBlocks
+        server.sendContent((const char*)block, kUf2Block);
+    }
+    for (uint32_t i = 0; i < extraBlocks; i++) {
+        memset(block, 0, sizeof(block));
+        putLe32(block, kUf2Magic0);
+        putLe32(block + 4, kUf2Magic1);
+        putLe32(block + 8, kUf2FlagFamily);
+        putLe32(block + 12, pager::kProvisionAddr + i * 256);
+        putLe32(block + 16, 256);
+        putLe32(block + 20, fwBlocks + i);
+        putLe32(block + 24, total);
+        putLe32(block + 28, kUf2FamilyNrf52840);
+        memcpy(block + 32, page + i * 256, 256);
+        putLe32(block + kUf2Block - 4, kUf2MagicEnd);
+        server.sendContent((const char*)block, kUf2Block);
+    }
+}
+
 void setupHttp() {
     const char* headers[] = {"Authorization", "Content-Type"};
     server.collectHeaders(headers, 2);
@@ -1277,6 +2024,7 @@ void setupHttp() {
     server.on("/api/send", HTTP_POST, apiSend);
     server.on("/api/messages", HTTP_GET, apiMessages);
     server.on("/api/pagers", HTTP_GET, apiPagers);
+    server.on("/api/pagers", HTTP_POST, apiPagersPost);
     server.on("/api/status", HTTP_GET, apiStatus);
     server.on("/api/settings", HTTP_GET, apiSettingsGet);
     server.on("/api/settings", HTTP_POST, apiSettingsPost);
@@ -1285,6 +2033,9 @@ void setupHttp() {
     server.on("/api/scan", HTTP_POST, apiScanPost);
     server.on("/api/reboot", HTTP_POST, apiReboot);
     server.on("/api/time", HTTP_POST, apiTime);
+    server.on("/api/export", HTTP_GET, apiExport);
+    server.on("/api/import", HTTP_POST, apiImport);
+    server.on("/pager.uf2", HTTP_GET, servePagerFirmware);
     server.onNotFound([] {
         // Captive portal: phones probe random URLs on the AP; send them to setup.
         if (viaAp() && !server.uri().startsWith("/api/")) {
@@ -1353,15 +2104,18 @@ void setup() {
     // STA interface starts.
     WiFi.setHostname(cfg.hostname.c_str());
     WiFi.mode(WIFI_STA);  // RF on, so esp_random() below is truly random
+    if (!LittleFS.begin(true)) Serial.println("LittleFS failed; registry and log will not persist");
     loadPagers();
+    bool restored = loadMessages();
     cipher.setKey(cfg.keySet ? cfg.key : pager::kDefaultKey);
-    // Random start so a rebooted base does not reuse seq numbers that pagers
-    // still remember and would drop as duplicates.
-    txSeq = esp_random();
+    // With no saved log, start at random so a reflashed base does not reuse
+    // seq numbers that pagers still remember and would drop as duplicates.
+    if (!restored) txSeq = esp_random();
 
-    splash("датчик");
+    splash("датчики");
     Wire1.begin(kSensorSda, kSensorScl, 100000);
     probeSensor();
+    probeRtc();
 
     splash("радио");
     loraSpi.begin(kLoraSck, kLoraMiso, kLoraMosi, kLoraNss);
@@ -1372,16 +2126,20 @@ void setup() {
     if (st == RADIOLIB_ERR_NONE) st = radio.setDio2AsRfSwitch(true);
     if (st == RADIOLIB_ERR_NONE) st = pager::configureRadio(radio, cfg.freqKHz, cfg.mode, cfg.power);
     if (st != RADIOLIB_ERR_NONE) {
-        snprintf(status, sizeof(status), "радио: %d", st);
+        setStatus("радио: ошибка %d", st);
+        statusUntil = UINT32_MAX / 2 + millis();  // keep it on screen
         draw();
         while (true) delay(1000);
     }
     radio.setDio1Action(onRadioIrq);
-    snprintf(status, sizeof(status), "готов");
 
     splash("WiFi");
     applyTimezone();
     setupHttp();
+    mqtt.setBufferSize(4096);  // the retained pager list runs ~100 bytes per pager
+    mqtt.setSocketTimeout(2);
+    mqttNet.setTimeout(2000);
+    mqtt.setCallback(onMqttMessage);
     if (MDNS.begin(cfg.hostname.c_str())) MDNS.addService("http", "tcp", 80);
     if (cfg.wifiSsid.isEmpty()) {
         enterApMode();
@@ -1399,19 +2157,44 @@ void setup() {
 void loop() {
     netLoop();
 
-    // Clock on the OLED: redraw when the minute changes or NTP first syncs.
-    static uint32_t lastClockCheck = 0;
-    if (millis() - lastClockCheck >= 1000) {
-        lastClockCheck = millis();
+    // OLED, checked once a second: the minute changed or the clock first
+    // synced, an event text expired, or the AP row flips name/address.
+    static uint32_t lastScreenCheck = 0;
+    static bool statusShown = false;
+    if (millis() - lastScreenCheck >= 1000) {
+        lastScreenCheck = millis();
+        bool redrawNow = false;
         if (timeValid()) {
             time_t now = time(nullptr);
             struct tm lt;
             localtime_r(&now, &lt);
-            if (lt.tm_hour * 60 + lt.tm_min != drawnMinute) draw();
+            redrawNow |= lt.tm_hour * 60 + lt.tm_min != drawnMinute;
         }
+        bool showing = (int32_t)(millis() - statusUntil) < 0;
+        redrawNow |= showing != statusShown || (showing && status[0]);
+        statusShown = showing;
+        static uint32_t apPhase = 0;
+        if (apActive() && millis() / 3000 != apPhase) {
+            apPhase = millis() / 3000;
+            redrawNow = true;
+        }
+        if (redrawNow) draw();
+    }
+
+    if (rtcNeedsWrite && rtcInfo.present && timeValid()) {
+        rtcNeedsWrite = false;
+        // Write on a second boundary: the DS3231 restarts its 1 Hz count at
+        // the write, so a mid-second write would leave it behind.
+        struct timeval tv;
+        gettimeofday(&tv, nullptr);
+        time_t sec = tv.tv_sec;
+        while (gettimeofday(&tv, nullptr), tv.tv_sec == sec) delay(1);
+        rtc.adjust(DateTime((uint32_t)tv.tv_sec));  // UTC; also clears the lost-power flag
+        Serial.println("DS3231 set");
     }
 
     server.handleClient();
+    mqttLoop();
     handleSerial();
 
     if (radioIrq) {
@@ -1422,6 +2205,7 @@ void loop() {
     checkTimeout();
 
     if (pagersDirty && millis() - lastPagersSave >= kPagersSaveMs) savePagers();
+    if (messagesDirty && (messagesUrgent || millis() - lastMessagesSave >= kMessagesSaveMs)) saveMessages();
 
     bool idle = !current && (int32_t)(millis() - holdUntil) >= 0;
     // Before startNext(), so a time answer does not wait for the whole queue;
@@ -1430,9 +2214,12 @@ void loop() {
         timeReply.pending = false;
         sendTime();
     }
-    if (idle && env.present && (int32_t)(millis() - env.nextSend) >= 0) {
+    if (idle && env.type != Sensor::None && (int32_t)(millis() - env.nextSend) >= 0) {
         env.nextSend = millis() + kEnvEveryMs;
-        if (readSensor()) sendEnv();
+        if (readSensor()) {
+            sendEnv();
+            mqttPublishEnv();
+        }
     }
     // A scan takes the radio off our frequency for ~35 s, so only when idle.
     if (idle && scanState == ScanState::Queued) runScan();
@@ -1440,6 +2227,7 @@ void loop() {
 
     if (rebootRequested) {
         if (pagersDirty) savePagers();
+        if (messagesDirty) saveMessages();
         delay(300);  // let the HTTP response go out
         ESP.restart();
     }

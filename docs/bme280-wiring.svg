@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 490" width="760" height="490" font-family="DejaVu Sans, Arial, sans-serif">
-  <title>BME280 to Heltec Wireless Stick V3</title>
-  <rect width="760" height="490" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 510" width="760" height="510" font-family="DejaVu Sans, Arial, sans-serif">
+  <title>BME280 / BMP280 / DS3231 to Heltec Wireless Stick V3</title>
+  <rect width="760" height="510" fill="#ffffff"/>
 
   <text x="380" y="34" text-anchor="middle" font-size="20" font-weight="bold" fill="#222">Подключение BME280 к базе (Heltec Wireless Stick V3)</text>
 
@@ -61,5 +61,6 @@
     <text x="40" y="435">• Запасной вариант: SDA на GPIO 17, SCL на GPIO 18 (шина экрана), база проверит и её.</text>
     <text x="40" y="455">• Положение выводов на рисунке условное: ищи подписи 3V3, GND, 2, 3 на гребёнке платы.</text>
     <text x="40" y="475">• Вынеси датчик на проводах на несколько см от платы: рядом с ESP32 и LoRa он завышает температуру.</text>
+    <text x="40" y="495">• BMP280 и часы DS3231 подключаются так же, параллельно к тем же четырём проводам.</text>
   </g>
 </svg>

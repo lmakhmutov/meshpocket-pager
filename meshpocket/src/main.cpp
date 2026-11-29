@@ -5,8 +5,8 @@
 // Button: short press marks the shown message read, then pages through it
 // and through older messages. Hold (0.8 s) jumps back to the newest.
 //
-// Settings (name, frequency, mode, power, key) come from CONFIG.TXT on the
-// USB drive the pager shows while plugged in.
+// Settings (name, frequency, mode, power, key) are baked into the UF2 by the
+// base (pager_proto.h, kProvisionAddr) and applied at the first boot.
 
 #include <Adafruit_TinyUSB.h>
 #include <Arduino.h>
@@ -17,7 +17,6 @@
 
 #include "config.h"
 #include "pager_proto.h"
-#include "usb_disk.h"
 
 namespace {
 
@@ -577,59 +576,6 @@ bool handleButton(uint8_t shorts, uint8_t holds) {
     return sent;
 }
 
-// Reads CONFIG.TXT after the host has finished writing it and applies it if
-// it changed. Returns true if the radio was reconfigured (RX needs re-arming).
-bool applyConfigFromDisk() {
-    static char text[2048];
-    static uint32_t lastHash = 0;
-    size_t len = 0, size = 0;
-    DiskRead r = usbDiskReadConfig(text, sizeof(text), len, size);
-    if (r == DiskRead::Busy) return false;  // retried on the next pass
-    usbDiskDone();
-    if (r == DiskRead::Missing) return false;
-
-    uint32_t hash = 2166136261u;  // FNV-1a, to skip writes that left the file as is
-    for (size_t i = 0; i < len; i++) hash = (hash ^ (uint8_t)text[i]) * 16777619u;
-    if (hash == lastHash) return false;
-    lastHash = hash;
-
-    // Fields missing from the file keep their current values.
-    Config next = cfg;
-    char err[64];
-    bool ok = size <= sizeof(text);
-    if (!ok) snprintf(err, sizeof(err), "файл больше %u байт", (unsigned)sizeof(text));
-    if (ok) ok = parseConfig(text, len, next, err, sizeof(err));
-    if (!ok) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "CONFIG.TXT не принят: %s", err);
-        addLocalMessage(msg);
-        redraw(Refresh::Auto);
-        return false;
-    }
-    bool same = strcmp(next.name, cfg.name) == 0 && next.freqKHz == cfg.freqKHz && next.mode == cfg.mode &&
-                next.power == cfg.power &&
-                next.keySet == cfg.keySet && memcmp(next.key, cfg.key, sizeof(cfg.key)) == 0;
-    if (same) return false;
-
-    cfg = next;
-    bool saved = saveConfig(cfg);
-    cipher.setKey(cfg.keySet ? cfg.key : pager::kDefaultKey);
-    radio.standby();
-    pager::configureRadio(radio, cfg.freqKHz, cfg.mode, cfg.power);
-
-    char msg[200];  // Cyrillic takes two bytes a letter
-    snprintf(msg, sizeof(msg), "Настройки %s: имя %s, %lu.%03lu МГц, %s, %d дБм, ключ %s",
-             saved ? "сохранены" : "НЕ сохранены", cfg.name[0] ? cfg.name : "-",
-             (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000),
-             pager::modeName(cfg.mode), cfg.power, cfg.keySet ? "свой" : "общий");
-    addLocalMessage(msg);
-    redraw(Refresh::Auto);
-    // Tell the bases our (possibly new) name and pick up the time.
-    timeRetryMs = kTimeRetryMinMs;
-    requestTime();
-    return true;
-}
-
 void blinkIfUnread() {
     if (!anyUnread() || millis() - lastBlinkMs < kBlinkEveryMs) return;
     lastBlinkMs = millis();
@@ -640,9 +586,6 @@ void blinkIfUnread() {
 
 // Sleep until the earliest of: next minute boundary (clock tick), return to
 // the newest message, next LED blink. Capped at kIdleWakeMs.
-// Settings are applied on eject. Hosts that never send eject get them this
-// long after their last write.
-constexpr uint32_t kDiskQuietMs = 10000;
 
 uint32_t sleepMs() {
     uint32_t ms = kIdleWakeMs;
@@ -659,7 +602,6 @@ uint32_t sleepMs() {
         uint32_t since = now - lastBlinkMs;
         ms = min(ms, since >= kBlinkEveryMs ? 1 : kBlinkEveryMs - since);
     }
-    if (usbDiskPending()) ms = min(ms, (uint32_t)500);  // on USB power anyway
     return ms;
 }
 
@@ -674,10 +616,8 @@ void setup() {
     wakeSem = xSemaphoreCreateBinary();
 
     bool fsOk = loadConfig(cfg);
+    bool provisioned = fsOk && applyProvisioning(cfg);
     cipher.setKey(cfg.keySet ? cfg.key : pager::kDefaultKey);
-    static char cfgText[2048];
-    size_t cfgLen = formatConfig(cfg, cfgText, sizeof(cfgText));
-    usbDiskBegin(cfgText, cfgLen, [] { xSemaphoreGive(wakeSem); });
 
     pinMode(ADC_CTRL, OUTPUT);
     digitalWrite(ADC_CTRL, !ADC_CTRL_ENABLED);
@@ -709,6 +649,13 @@ void setup() {
     radio.setDio1Action(onRadioIrq);
 
     if (!fsOk) addLocalMessage("Ошибка flash: настройки не сохраняются");
+    if (provisioned) {
+        char msg[200];  // Cyrillic takes two bytes a letter
+        snprintf(msg, sizeof(msg), "Настройки из прошивки применены: имя %s, %lu.%03lu МГц, %s, %d дБм",
+                 cfg.name[0] ? cfg.name : "-", (unsigned long)(cfg.freqKHz / 1000),
+                 (unsigned long)(cfg.freqKHz % 1000), pager::modeName(cfg.mode), cfg.power);
+        addLocalMessage(msg);
+    }
     redraw(Refresh::Full);
     requestTime();
     listen();
@@ -734,12 +681,6 @@ void loop() {
     takeButtonEvents(shorts, holds);
     if (shorts || holds) {
         rearm |= handleButton(shorts, holds);
-        drawn = true;
-    }
-
-    // Not while a packet waits in the FIFO: retuning would discard it.
-    if (!radioIrq && usbDiskReady(kDiskQuietMs) && applyConfigFromDisk()) {
-        rearm = true;
         drawn = true;
     }
 

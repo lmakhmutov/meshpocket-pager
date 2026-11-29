@@ -33,7 +33,7 @@ const char kWebPage[] PROGMEM = R"HTML(<!doctype html>
 <html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pager base</title>)HTML" PAGE_STYLE R"HTML(</head><body>
-<h1>Pager base</h1><div id="st">...</div>
+<h1 id="h">Pager base</h1><div id="st">...</div>
 
 <form id="f">
 <textarea id="text" placeholder="Сообщение" required></textarea><div id="cnt">0/200 байт</div>
@@ -44,8 +44,10 @@ const char kWebPage[] PROGMEM = R"HTML(<!doctype html>
 <table><thead><tr><th>#</th><th>Кому</th><th>Текст</th><th>Статус</th></tr></thead><tbody id="log"></tbody></table>
 
 <h2>Пейджеры</h2>
-<table><thead><tr><th>Имя</th><th>ID</th><th>Сигнал</th><th>Слышали</th></tr></thead><tbody id="pagers"></tbody></table>
-<p><a href="/setup">Настройки базы</a></p>
+<table><thead><tr><th>Имя</th><th>ID</th><th>Сигнал</th><th>Слышали</th><th></th></tr></thead><tbody id="pagers"></tbody></table>
+<div id="perr" class="err"></div>
+<div class="note">Новый пейджер добавляется на странице настроек: "Конфиг для пейджера". Имя ждёт, пока пейджер с этим конфигом не выйдет на связь.</div>
+<p><a href="/setup">Настройки базы</a> · <a href="/pager.uf2">Скачать прошивку пейджера</a></p>
 
 <script>)HTML" PAGE_COMMON_JS R"HTML(
 const names={queued:"в очереди",sending:"отправка",delivered:"доставлено",read:"прочитано",failed:"нет ответа"};
@@ -57,18 +59,41 @@ async function refresh(){
  try{
   const s=await get("/api/status");
   const e=s.sensor||{};
-  const envText=e.temp_c!=null?`, ${e.temp_c} °C, ${e.humidity} %, ${e.pressure_hpa} гПа`:e.type=="BMP280"?", найден BMP280 (не поддерживается: нет влажности)":"";
-  $("st").textContent=s.error?s.error+" (токен задаётся в настройках)":`База ${s.id}, ${s.ip}, ${s.freq_mhz.toFixed(3)} МГц, режим ${s.mode_name}, ${s.power_dbm} дБм, WiFi ${s.wifi_rssi} dBm, в очереди ${s.queued}`+(s.time?`, ${s.time}`:"")+envText;
+  const envText=e.temp_c!=null?`, ${e.type} ${e.temp_c} °C`+(e.humidity!=null?`, ${e.humidity} %`:"")+`, ${e.pressure_hpa} гПа`:"";
+  if(!s.error){document.title=s.name;$("h").textContent=s.name}
+  $("st").textContent=s.error?s.error+" (токен задаётся в настройках)":`${s.id}, ${s.ip}, ${s.freq_mhz.toFixed(3)} МГц, режим ${s.mode_name}, ${s.power_dbm} дБм, WiFi ${s.wifi_rssi} dBm, в очереди ${s.queued}`+(s.time?`, ${s.time}`:"")+envText;
   const m=await get("/api/messages");
   if(Array.isArray(m))$("log").innerHTML=m.map(x=>`<tr><td>${x.seq}</td><td>${x.to=="all"?"всем":who(x.to,x.to_name)}</td><td>${esc(x.text)}</td>`+
    `<td class="${x.state}">${names[x.state]||x.state}${x.from_pager?` (${who(x.from_pager,x.from_name)}, ${x.rssi} dBm)`:""}</td></tr>`).join("");
   const p=await get("/api/pagers");
   if(Array.isArray(p)){
-   $("pagers").innerHTML=p.map(x=>`<tr><td>${esc(x.name||"-")}</td><td>${x.id}</td><td>${x.rssi!=null?x.rssi+" dBm":"-"}</td>`+
-    `<td>${x.seen_s_ago!=null?Math.round(x.seen_s_ago/60)+" мин назад":"до перезагрузки"}</td></tr>`).join("");
-   $("pl").innerHTML=p.map(x=>`<option value="${esc(x.name||x.id)}">`).join("");
+   $("pagers").innerHTML=p.map(x=>{
+    const seen=x.seen_s_ago!=null?Math.round(x.seen_s_ago/60)+" мин назад":x.last_seen?new Date(x.last_seen*1000).toLocaleString():x.id?"давно":"-";
+    const ref=esc(x.id||x.name);
+    return `<tr><td>${esc(x.name||"-")}${x.reported?`<br><span class="note">на пейджере: ${esc(x.reported)}</span>`:""}</td>`+
+     `<td>${x.id||'<span class="note">ждёт подключения</span>'}</td><td>${x.rssi!=null?x.rssi+" dBm":"-"}</td><td>${seen}</td>`+
+     `<td><button class="sec" type="button" onclick="renamePager('${ref}',${!!x.id})">имя</button> `+
+     `<button class="sec" type="button" onclick="deletePager('${ref}',${!!x.id},'${esc(x.name||"")}')">удалить</button></td></tr>`}).join("");
+   $("pl").innerHTML=p.filter(x=>x.id).map(x=>`<option value="${esc(x.name||x.id)}">`).join("");
   }
  }catch(e){$("st").textContent="нет связи с базой"}
+}
+async function pagerAction(b){
+ $("perr").textContent="";
+ const [r,j]=await post("/api/pagers",b);
+ if(!r.ok)$("perr").textContent=j.error||r.status;
+ refresh();
+}
+function renamePager(ref,bound){
+ const n=prompt("Новое имя (до 16 байт). На экране пейджера оно появится после перепрошивки прошивкой с настройками.");
+ if(n)pagerAction(bound?{action:"rename",id:ref,new_name:n.trim()}:{action:"rename",name:ref,new_name:n.trim()});
+}
+function deletePager(ref,bound,name){
+ const need=name||ref;
+ const typed=prompt(`Удалить пейджер "${need}" из базы? Сообщения по имени на него перестанут уходить.\nДля подтверждения введи: ${need}`);
+ if(typed===null)return;
+ if(typed.trim()!==need){$("perr").textContent="Подтверждение не совпало, пейджер не удалён";return}
+ pagerAction(bound?{action:"delete",id:ref,confirm:typed.trim()}:{action:"delete",name:ref,confirm:typed.trim()});
 }
 $("f").onsubmit=async e=>{
  e.preventDefault();$("err").textContent="";
@@ -93,6 +118,12 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 <datalist id="nets"></datalist>
 <input id="wpass" type="password" placeholder="Пароль Wi-Fi (пусто: оставить сохранённый)">
 <label class="note"><input id="wopen" type="checkbox"> открытая сеть без пароля</label>
+<select id="ipmode"><option value="dhcp">IP-адрес автоматически (DHCP)</option><option value="static">Статический IP</option></select>
+<div id="ipbox" class="box" hidden>
+<div class="row"><input id="sip" placeholder="IP (192.168.1.50)"><input id="sgw" placeholder="Шлюз (192.168.1.1)"></div>
+<div class="row"><input id="smask" placeholder="Маска (255.255.255.0)"><input id="sdns" placeholder="DNS (пусто: шлюз)"></div>
+<div class="note">Если ошибся и база пропала из сети: удержи PRG 10 секунд, вернётся DHCP и откроется точка доступа.</div>
+</div>
 <button id="wsave" type="button">Сохранить и подключиться</button>
 <div id="wmsg" class="err"></div>
 </div>
@@ -126,25 +157,49 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 <div class="row"><input id="key" placeholder="Ключ: 32 hex (пусто: общий ключ)" maxlength="32"><button class="sec" id="gen" type="button">Сгенерировать</button></div>
 <button id="rsave" type="button">Сохранить радио</button>
 <div id="rmsg" class="err"></div>
-<div class="note">Частота, режим и ключ должны совпадать на всех базах и пейджерах. На пейджере они задаются в CONFIG.TXT на диске PAGER.
+<div class="note">Частота, режим и ключ должны совпадать на всех базах и пейджерах. Пейджер получает их с прошивкой, выпущенной базой (раздел ниже).
 Скан проходит всю полосу 863-870 МГц шагом 125 кГц (около 35 с); вверху самые тихие частоты.</div>
 </div>
 
-<h2>Конфиг для пейджера</h2>
+<h2>Выпуск пейджера</h2>
 <div class="box">
 <input id="pname" placeholder="Имя пейджера (до 16 байт, кириллица по 2 байта)">
-<button id="pdl" type="button">Скачать CONFIG.TXT</button>
+<button id="pfw" type="button">Скачать прошивку с настройками</button>
 <div id="pmsg" class="err"></div>
-<div class="note">Частота, режим, мощность и ключ берутся с базы (сохранённые), мощность потом можно поправить в файле. Подключи пейджер по USB, появится диск PAGER.
-Скачай файл, скопируй его на диск PAGER с заменой и извлеки диск: пейджер покажет "Настройки сохранены".
-Файл должен называться ровно CONFIG.TXT (браузер может назвать повторную загрузку "CONFIG (1).TXT").
+<div class="note">В прошивку вшиваются имя и сохранённые настройки радио этой базы (частота, режим, мощность, ключ),
+имя сразу заносится в список пейджеров. Дважды нажми reset на пейджере, появится диск, скопируй на него
+meshpocket-configured.uf2. Пейджер прошьётся, покажет "Настройки из прошивки применены" и выйдет на связь.
+После смены частоты, режима или ключа на базе пейджеры нужно перевыпустить.
 Из окна входа в сеть на телефоне скачивание не работает: открой эту страницу в обычном браузере.</div>
+</div>
+
+<h2>MQTT</h2>
+<div class="box">
+<div class="row"><input id="mhost" placeholder="Брокер (пусто: MQTT выключен)"><input id="mport" type="number" placeholder="Порт (1883)"></div>
+<div class="row"><input id="muser" placeholder="Логин (необязательно)"><input id="mpass" type="password" placeholder="Пароль (пусто: оставить)"></div>
+<input id="mtopic" placeholder="Префикс топиков (пусто: pager/<ID базы>)">
+<button id="msave" type="button">Сохранить MQTT</button>
+<div id="mmsg" class="err"></div>
+<div class="note">Отправка: публикуй в &lt;префикс&gt;/send JSON {"text":"...","to":"Маша"} или просто текст (всем).
+База публикует &lt;префикс&gt;/message (статусы сообщений), /status (online/offline), /info, /env, /pagers.</div>
+</div>
+
+<h2>Прошивки и резервная копия</h2>
+<div class="box">
+<div class="note" id="fwinfo"></div>
+<a href="/pager.uf2">Скачать прошивку пейджера без настроек (meshpocket.uf2)</a>
+<div class="row"><button class="sec" id="exp" type="button">Экспорт конфигурации</button>
+<label class="sec" style="padding:8px;border-radius:6px;background:#e5e7eb;text-align:center;cursor:pointer">Импорт конфигурации<input id="imp" type="file" accept=".json,application/json" hidden></label></div>
+<div id="xmsg" class="err"></div>
+<div class="note">Прошивка пейджера собрана вместе с прошивкой этой базы: шей их вместе. Экспорт содержит пароль Wi-Fi,
+ключ сети, токен API и пароль MQTT, храни файл бережно. После импорта база перезагрузится.</div>
 </div>
 
 <h2>База</h2>
 <div class="box">
 <div class="row"><div id="btime" class="note" style="align-self:center">Время базы: ...</div>
 <button class="sec" id="tsync" type="button">Взять время с этого устройства</button></div>
+<input id="bname" placeholder="Имя базы (видно в вебе и MQTT), например Кухня">
 <input id="host" placeholder="Имя хоста (pager-base)">
 <select id="tz">
 <option value="EET-2">Калининград (UTC+2)</option><option value="MSK-3">Москва (UTC+3)</option>
@@ -172,6 +227,10 @@ async function load(){
  $("st").textContent=`Wi-Fi: ${netNames[s.wifi_state]||s.wifi_state}`+(s.wifi_ssid?` (${s.wifi_ssid})`:"")+(s.wifi_connected?`, IP ${s.ip}`:"")+`. Точка доступа: ${s.ap_ssid}`;
  if(document.activeElement!==$("ssid")&&!$("ssid").value)$("ssid").value=s.wifi_ssid;
  if(!$("mode").options.length){
+  $("ipmode").value=s.ip_mode;$("sip").value=s.static_ip;$("sgw").value=s.gateway;$("smask").value=s.netmask;$("sdns").value=s.dns;
+  $("ipbox").hidden=s.ip_mode!=="static";
+  $("bname").value=s.base_name;
+  $("mhost").value=s.mqtt_host;$("mport").value=s.mqtt_port;$("muser").value=s.mqtt_user;$("mtopic").value=s.mqtt_topic;
   $("freq").value=s.freq;$("power").value=s.power;$("key").value=s.key;$("host").value=s.hostname;
   $("mode").innerHTML=s.modes.map((m,i)=>`<option value="${i}">Режим ${i}: ${m.name} (SF${m.sf})</option>`).join("");
   $("mode").value=s.mode;
@@ -186,8 +245,9 @@ $("wscan").onclick=async()=>{
  $("nets").innerHTML=n.map(x=>`<option value="${esc(x.ssid)}">${x.rssi} dBm${x.open?", открытая":""}</option>`).join("");
  $("wmsg").textContent=`Найдено сетей: ${n.length}. Выбери в поле "Сеть".`;
 };
+$("ipmode").onchange=()=>{$("ipbox").hidden=$("ipmode").value!=="static"};
 $("wsave").onclick=async()=>{
- const b={wifi_ssid:$("ssid").value.trim()};
+ const b={wifi_ssid:$("ssid").value.trim(),ip_mode:$("ipmode").value,ip:$("sip").value.trim(),gateway:$("sgw").value.trim(),netmask:$("smask").value.trim(),dns:$("sdns").value.trim()};
  if($("wopen").checked)b.wifi_pass="";else if($("wpass").value)b.wifi_pass=$("wpass").value;
  const [r,j]=await post("/api/settings",b);
  msg("wmsg",r,j,"Сохранено. База подключается; новый IP будет на её экране. Точка доступа выключится через минуту после подключения.");
@@ -195,10 +255,10 @@ $("wsave").onclick=async()=>{
 $("gen").onclick=()=>{const a=new Uint8Array(16);crypto.getRandomValues(a);$("key").value=[...a].map(b=>b.toString(16).padStart(2,"0")).join("")};
 $("rsave").onclick=async()=>{
  const [r,j]=await post("/api/settings",{freq:$("freq").value.trim(),mode:+$("mode").value,power:+$("power").value,key:$("key").value.trim()});
- msg("rmsg",r,j,"Сохранено. Поменяй CONFIG.TXT на пейджерах.");
+ msg("rmsg",r,j,"Сохранено. Перевыпусти прошивку пейджеров (раздел \"Выпуск пейджера\").");
 };
 $("bsave").onclick=async()=>{
- const b={hostname:$("host").value.trim(),timezone:$("tz").value};
+ const b={base_name:$("bname").value.trim(),hostname:$("host").value.trim(),timezone:$("tz").value};
  if($("newtok").value)b.api_token=$("newtok").value;
  const [r,j]=await post("/api/settings",b);
  if(r.ok&&b.api_token){try{localStorage.setItem("tok",b.api_token)}catch(e){};$("tok").value=b.api_token}
@@ -213,35 +273,42 @@ $("tsync").onclick=async()=>{
  const [r,j]=await post("/api/time",{unix_ms:Date.now()});
  msg("bmsg",r,j,"Время установлено. Пейджеры возьмут его при следующем запросе времени.");loadTime();
 };
+$("msave").onclick=async()=>{
+ const b={mqtt_host:$("mhost").value.trim(),mqtt_port:+($("mport").value||1883),mqtt_user:$("muser").value.trim(),mqtt_topic:$("mtopic").value.trim()};
+ if($("mpass").value)b.mqtt_pass=$("mpass").value;
+ const [r,j]=await post("/api/settings",b);msg("mmsg",r,j,"Сохранено, база переподключается к брокеру.");
+};
+$("exp").onclick=async()=>{
+ $("xmsg").textContent="";
+ const r=await fetch("/api/export",{headers:hdr()});
+ if(!r.ok){$("xmsg").className="err";$("xmsg").textContent=(await r.json()).error||r.status;return}
+ const name=(r.headers.get("Content-Disposition")||"").match(/filename="([^"]+)"/);
+ const a=document.createElement("a");a.href=URL.createObjectURL(await r.blob());a.download=name?name[1]:"base-config.json";a.click();
+};
+$("imp").onchange=async()=>{
+ const f=$("imp").files[0];if(!f)return;
+ if(!confirm("Заменить настройки и список пейджеров из файла "+f.name+"? База перезагрузится."))return;
+ let body;try{body=JSON.parse(await f.text())}catch(e){$("xmsg").className="err";$("xmsg").textContent="Файл не JSON";return}
+ const [r,j]=await post("/api/import",body);msg("xmsg",r,j,"Импортировано, база перезагружается.");
+};
+async function loadFw(){
+ const s=await get("/api/status");if(s.error)return;
+ $("fwinfo").textContent=`Прошивка базы собрана ${s.firmware_built}. Прошивка пейджера: ${s.pager_firmware_bytes?Math.round(s.pager_firmware_bytes/1024)+" КБ":"не встроена"}.`+
+  (s.mqtt_connected?" MQTT подключён.":"");
+}
 $("reboot").onclick=async()=>{if(!confirm("Перезагрузить базу?"))return;const [r,j]=await post("/api/reboot",{});msg("bmsg",r,j,"Перезагружается...")};
 
-// Same text the pager writes itself (config.cpp formatConfig), CRLF.
-let saved=null;
-function pagerConfig(){
- const name=$("pname").value.trim();
- if(new TextEncoder().encode(name).length>16)throw "Имя длиннее 16 байт";
- if(/[#\r\n]/.test(name))throw "Имя не должно содержать # и переводы строк";
- return ["# Настройки пейджера. Сохрани файл и извлеки диск, пейджер применит их сам.","#",
-  "# name: имя на экране и на базе, до 16 байт (кириллица занимает 2 байта)","name="+name,"#",
-  `# freq: частота в МГц (${saved.freq_min.toFixed(3)}..${saved.freq_max.toFixed(3)}), должна совпадать с базой`,"freq="+saved.freq,"#",
-  `# power: мощность передачи в дБм (${saved.power_min}..${saved.power_max}), у каждого устройства своя.`,"#   Какая мощность разрешена, зависит от страны и частоты.","power="+saved.power,"#",
-  "# mode: режим передачи, должен совпадать с базой","#   0 = быстрый (SF7), 1 = средний (SF9), 2 = дальний (SF11),",
-  "#   3 = максимальный (SF12, дальше всего, но приём тратит в ~4 раза больше)","mode="+saved.mode,"#",
-  "# key: 32 hex-символа, тот же, что на базе.","# Пусто: общий ключ по умолчанию, сообщения может прочитать кто угодно.","key="+saved.key,""].join("\r\n");
-}
-async function withConfig(fn){
+$("pfw").onclick=async()=>{
  $("pmsg").className="err";$("pmsg").textContent="";
- try{
-  saved=await get("/api/settings");if(saved.error)throw saved.error;
-  await fn(new Blob([pagerConfig()],{type:"text/plain"}));
- }catch(e){$("pmsg").textContent=e.message||e}
-}
-$("pdl").onclick=()=>withConfig(async b=>{
- const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="CONFIG.TXT";a.click();
- setTimeout(()=>URL.revokeObjectURL(a.href),1000);
- $("pmsg").className="ok";$("pmsg").textContent="Скачан CONFIG.TXT: скопируй его на диск PAGER с заменой и извлеки диск.";
-});
-
+ const name=$("pname").value.trim();
+ if(!name){$("pmsg").textContent="Введи имя пейджера";return}
+ if(new TextEncoder().encode(name).length>16){$("pmsg").textContent="Имя длиннее 16 байт";return}
+ $("pmsg").className="note";$("pmsg").textContent="Готовлю прошивку...";
+ const r=await fetch("/pager.uf2?name="+encodeURIComponent(name),{headers:hdr()});
+ if(!r.ok){$("pmsg").className="err";$("pmsg").textContent=(await r.json()).error||r.status;return}
+ const a=document.createElement("a");a.href=URL.createObjectURL(await r.blob());a.download="meshpocket-configured.uf2";a.click();
+ $("pmsg").className="ok";$("pmsg").textContent="Скачано. Дважды нажми reset на пейджере и скопируй файл на появившийся диск.";
+};
 let scanTimer=null;
 async function pollScan(){
  const s=await get("/api/scan");if(s.error)return;
@@ -257,5 +324,5 @@ async function pollScan(){
  if(s.state=="queued"||s.state=="running")scanTimer=setTimeout(pollScan,1000);
 }
 $("scan").onclick=async()=>{const [r,j]=await post("/api/scan",{});if(!r.ok){$("scanst").textContent=j.error;return}clearTimeout(scanTimer);pollScan()};
-load();loadTime();pollScan();setInterval(load,5000);setInterval(loadTime,5000);
+load();loadTime();loadFw();pollScan();setInterval(load,5000);setInterval(loadTime,5000);
 </script></body></html>)HTML";
