@@ -40,7 +40,10 @@ inline const char* modeName(int mode) {
     return names[mode];
 }
 
-constexpr uint8_t kCodingRate = 7;     // 4/7
+// Coding rate 4/5..4/8 (stored as the denominator). Higher means more error
+// correction and longer packets.
+constexpr uint8_t kCrMin = 5, kCrMax = 8, kDefaultCr = 5;
+inline bool validCr(int cr) { return cr >= kCrMin && cr <= kCrMax; }
 constexpr uint8_t kSyncWord = 0x12;    // private network
 constexpr float kTcxoVoltage = 1.8f;   // both boards power the TCXO from DIO3
 
@@ -56,17 +59,39 @@ constexpr uint8_t kMinRxSymbols = 8;
 // 16 symbols: the base needs a few ms after its own TX to be listening again,
 // and 12 symbols at SF7 last only 12 ms.
 constexpr uint16_t kShortPreambleSymbols = 16;
-inline uint16_t modePreambleSymbols(int mode) {
-    static const uint16_t ms[kModeCount] = {1000, 1000, 1500, 2000};
-    float symbolMs = (float)(1 << modeSF(mode)) / kBandwidthKHz;
-    return (uint16_t)(ms[mode] / symbolMs) + kMinRxSymbols;
+// How often a pager's receiver wakes, which sets the base's preamble length:
+// longer saves pager battery, shorter delivers sooner. 0 = per-mode default.
+constexpr uint16_t kWakeChoicesMs[] = {0, 1000, 2000, 4000};
+inline bool validWake(int ms) {
+    for (uint16_t w : kWakeChoicesMs) {
+        if (w == ms) return true;
+    }
+    return false;
+}
+
+// Everything about the modulation that bases and pagers must share.
+struct Modem {
+    uint8_t mode = kDefaultMode;
+    uint8_t cr = kDefaultCr;
+    uint16_t wakeMs = 0;
+};
+
+inline uint16_t wakeMs(const Modem& m) {
+    static const uint16_t autoMs[kModeCount] = {1000, 1000, 1500, 2000};
+    return m.wakeMs ? m.wakeMs : autoMs[m.mode];
+}
+
+inline uint16_t preambleSymbols(const Modem& m) {
+    float symbolMs = (float)(1 << modeSF(m.mode)) / kBandwidthKHz;
+    return (uint16_t)(wakeMs(m) / symbolMs) + kMinRxSymbols;
 }
 
 // Sets frequency, SF, preamble and TX power. The radio must be in standby.
-inline int16_t configureRadio(SX1262& radio, uint32_t freqKHz, int mode, int powerDbm) {
+inline int16_t configureRadio(SX1262& radio, uint32_t freqKHz, const Modem& m, int powerDbm) {
     int16_t st = radio.setFrequency(freqMHz(freqKHz));
-    if (st == RADIOLIB_ERR_NONE) st = radio.setSpreadingFactor(modeSF(mode));  // LDRO follows automatically
-    if (st == RADIOLIB_ERR_NONE) st = radio.setPreambleLength(modePreambleSymbols(mode));
+    if (st == RADIOLIB_ERR_NONE) st = radio.setSpreadingFactor(modeSF(m.mode));  // LDRO follows automatically
+    if (st == RADIOLIB_ERR_NONE) st = radio.setCodingRate(m.cr);
+    if (st == RADIOLIB_ERR_NONE) st = radio.setPreambleLength(preambleSymbols(m));
     if (st == RADIOLIB_ERR_NONE) st = radio.setOutputPower(powerDbm);
     // begin() limits PA current to 60 mA, which clips the output above
     // about 15 dBm. 140 mA covers the full 22 dBm.
@@ -123,29 +148,29 @@ constexpr size_t kMicLen = 4;
 constexpr size_t kMaxPayload = 200;
 constexpr size_t kMaxPacket = kHeaderLen + kMaxPayload + kMicLen;
 
-// LoRa time on air (Semtech formula: explicit header, CRC on, coding rate
-// 4/7, low data rate optimisation at SF11/12 with BW125) for a packet of
-// len bytes and the given preamble.
-inline uint32_t airtimeMs(int mode, size_t len, uint16_t preambleSymbols) {
-    int sf = modeSF(mode);
+// LoRa time on air (Semtech formula: explicit header, CRC on, low data rate
+// optimisation at SF11/12 with BW125) for a packet of len bytes and the
+// given preamble.
+inline uint32_t airtimeMs(const Modem& m, size_t len, uint16_t preamble) {
+    int sf = modeSF(m.mode);
     int de = sf >= 11 ? 1 : 0;
     float symbolMs = (float)(1 << sf) / kBandwidthKHz;
     int num = 8 * (int)len - 4 * sf + 28 + 16;
     int den = 4 * (sf - 2 * de);
-    // (CR + 4) in the formula is the coding-rate denominator, 7 for 4/7.
-    int payloadSymbols = 8 + (num > 0 ? (num + den - 1) / den * kCodingRate : 0);
-    return (uint32_t)((preambleSymbols + 4.25f + payloadSymbols) * symbolMs) + 1;
+    // (CR + 4) in the formula is the coding-rate denominator.
+    int payloadSymbols = 8 + (num > 0 ? (num + den - 1) / den * m.cr : 0);
+    return (uint32_t)((preamble + 4.25f + payloadSymbols) * symbolMs) + 1;
 }
 
 // Airtime of an ACK (short preamble) plus a margin.
-inline uint32_t ackSlotMs(int mode) {
-    return airtimeMs(mode, kHeaderLen + kBatteryLen + kMicLen, kShortPreambleSymbols) + 150;
+inline uint32_t ackSlotMs(const Modem& m) {
+    return airtimeMs(m, kHeaderLen + kBatteryLen + kMicLen, kShortPreambleSymbols) + 150;
 }
 
 // Airtime of a TIME answer (long preamble) plus a margin: bases answering one
 // TIMEREQ pick different slots of this length so they do not overlap.
-inline uint32_t timeSlotMs(int mode) {
-    return airtimeMs(mode, kHeaderLen + kTimePayloadLen + kMicLen, modePreambleSymbols(mode)) + 150;
+inline uint32_t timeSlotMs(const Modem& m) {
+    return airtimeMs(m, kHeaderLen + kTimePayloadLen + kMicLen, preambleSymbols(m)) + 150;
 }
 
 constexpr size_t kKeyLen = 16;
@@ -304,5 +329,91 @@ class Cipher {
     RadioLibSoftwareAES128 enc_, mac_;
     uint8_t encKey_[kKeyLen], macKey_[kKeyLen];
 };
+
+// Text on air: ASCII as is, Russian letters one byte each in the CP1251
+// layout (А-я = 0xC0-0xFF, Ё = 0xA8, ё = 0xB8), any other character as
+// kTextEscape followed by its UTF-8 bytes. Russian text takes half the
+// airtime of UTF-8.
+constexpr uint8_t kTextEscape = 0x80;
+constexpr size_t kMaxTextUtf8 = 2 * kMaxPayload;  // decoded size of a full payload
+
+inline size_t utf8SeqLen(uint8_t lead) {
+    if (lead < 0x80) return 1;
+    if ((lead & 0xE0) == 0xC0) return 2;
+    if ((lead & 0xF0) == 0xE0) return 3;
+    if ((lead & 0xF8) == 0xF0) return 4;
+    return 1;  // stray continuation byte: pass it through alone
+}
+
+// Encodes as much of utf8 as fits in cap bytes without splitting a
+// character. Returns the encoded length; *consumed gets the UTF-8 bytes used.
+inline size_t encodeText(const char* utf8, uint8_t* out, size_t cap, size_t* consumed = nullptr) {
+    const uint8_t* s = (const uint8_t*)utf8;
+    size_t i = 0, o = 0;
+    while (s[i]) {
+        uint8_t c = s[i];
+        size_t len = utf8SeqLen(c);
+        for (size_t k = 1; k < len; k++) {
+            if (!s[i + k]) len = k;  // truncated sequence at the end
+        }
+        int code = -1;
+        if (c < 0x80) {
+            code = c;
+        } else if (len == 2 && (c == 0xD0 || c == 0xD1)) {
+            uint32_t cp = ((c & 0x1F) << 6) | (s[i + 1] & 0x3F);
+            if (cp >= 0x410 && cp <= 0x44F) code = 0xC0 + (cp - 0x410);
+            if (cp == 0x401) code = 0xA8;
+            if (cp == 0x451) code = 0xB8;
+        }
+        size_t need = code >= 0 ? 1 : 1 + len;
+        if (o + need > cap) break;
+        if (code >= 0) {
+            out[o++] = code;
+        } else {
+            out[o++] = kTextEscape;
+            memcpy(out + o, s + i, len);
+            o += len;
+        }
+        i += len;
+    }
+    if (consumed) *consumed = i;
+    return o;
+}
+
+inline size_t encodedTextLen(const char* utf8) {
+    static uint8_t scratch[4 * kMaxTextUtf8];
+    return encodeText(utf8, scratch, sizeof(scratch));
+}
+
+// Decodes into out (NUL-terminated, cap >= 1); returns the UTF-8 length.
+// Stops before a character that does not fit, so out stays valid UTF-8.
+inline size_t decodeText(const uint8_t* in, size_t len, char* out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = in[i];
+        uint8_t ch[4];
+        size_t n = 0;
+        if (b < 0x80) {
+            ch[n++] = b;
+        } else if (b == kTextEscape) {
+            size_t avail = len - i - 1;
+            size_t want = avail ? utf8SeqLen(in[i + 1]) : 0;
+            n = want < avail ? want : avail;
+            memcpy(ch, in + i + 1, n);
+            i += n;
+        } else if (b == 0xA8 || b == 0xB8 || b >= 0xC0) {
+            uint32_t cp = b == 0xA8 ? 0x401 : b == 0xB8 ? 0x451 : 0x410 + (b - 0xC0);
+            ch[n++] = 0xC0 | (cp >> 6);
+            ch[n++] = 0x80 | (cp & 0x3F);
+        } else {
+            ch[n++] = '?';
+        }
+        if (o + n + 1 > cap) break;
+        memcpy(out + o, ch, n);
+        o += n;
+    }
+    out[o] = 0;
+    return o;
+}
 
 }  // namespace pager

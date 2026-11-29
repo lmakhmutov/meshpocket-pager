@@ -77,7 +77,7 @@ struct Message {
     int16_t rssi = 0;
     bool local = false;   // generated on the pager (settings notices), never ACKed
     int32_t minute = -1;  // local receive time, -1 if the clock was unknown
-    char text[pager::kMaxPayload + 1] = {};
+    char text[pager::kMaxTextUtf8 + 1] = {};  // decoded: Russian takes 2 bytes per letter here
 };
 
 Message history[kHistorySize];  // ring, newest at historyHead
@@ -258,10 +258,10 @@ uint32_t batteryMillivolts() {
 
 void listen() {
     lastListen = millis();
-    int16_t st = radio.startReceiveDutyCycleAuto(pager::modePreambleSymbols(cfg.mode), pager::kMinRxSymbols);
+    int16_t st = radio.startReceiveDutyCycleAuto(pager::preambleSymbols(cfg.modem), pager::kMinRxSymbols);
     if (st != RADIOLIB_ERR_NONE) {
         radio.standby();  // one retry from a known state
-        st = radio.startReceiveDutyCycleAuto(pager::modePreambleSymbols(cfg.mode), pager::kMinRxSymbols);
+        st = radio.startReceiveDutyCycleAuto(pager::preambleSymbols(cfg.modem), pager::kMinRxSymbols);
     }
     if (st != RADIOLIB_ERR_NONE) {
         Serial.printf("rx duty cycle failed: %d\n", st);
@@ -288,7 +288,7 @@ void send(pager::Type type, uint16_t dst, uint16_t seq, const char* extra = "") 
     radio.clearDio1Action();
     radio.setPreambleLength(pager::kShortPreambleSymbols);
     int16_t st = radio.transmit(buf, n);
-    radio.setPreambleLength(pager::modePreambleSymbols(cfg.mode));
+    radio.setPreambleLength(pager::preambleSymbols(cfg.modem));
     radio.setDio1Action(onRadioIrq);
     if (st != RADIOLIB_ERR_NONE) Serial.printf("tx failed: %d\n", st);
 }
@@ -299,8 +299,8 @@ void send(pager::Type type, uint16_t dst, uint16_t seq, const char* extra = "") 
 // NOTE: a single word wider than the screen is clipped, not split.
 int drawWrapped(const char* s, int x, int y, int width, int firstLine, int maxLines, bool draw) {
     // static: keeps ~400 bytes off the small loop-task stack.
-    static char line[pager::kMaxPayload + 1];
-    static char cand[pager::kMaxPayload + 1];
+    static char line[pager::kMaxTextUtf8 + 1];
+    static char cand[pager::kMaxTextUtf8 + 1];
     line[0] = 0;
     int lines = 0;
 
@@ -536,7 +536,7 @@ bool handlePacket() {
             int16_t rssi = radio.getRSSI();
             if (pkt.dst == pager::kBroadcast) {
                 // Every pager ACKs a broadcast; random slots keep the ACKs apart.
-                delay(random(pager::kBroadcastAckSlots) * pager::ackSlotMs(cfg.mode));
+                delay(random(pager::kBroadcastAckSlots) * pager::ackSlotMs(cfg.modem));
             }
             send(pager::Type::Ack, pkt.src, pkt.seq);
             // Listen through the e-ink refresh (2-3 s) instead of being deaf.
@@ -552,7 +552,7 @@ bool handlePacket() {
                 m.seq = pkt.seq;
                 m.rssi = rssi;
                 m.minute = currentMinute();
-                memcpy(m.text, pkt.payload, pkt.len + 1);
+                pager::decodeText(pkt.payload, pkt.len, m.text, sizeof(m.text));
                 viewIdx = 0;
                 viewPage = 0;
                 lastBlinkMs = millis();
@@ -720,11 +720,11 @@ void setup() {
 
     SPI.begin();
     int16_t st = radio.begin(pager::freqMHz(cfg.freqKHz), pager::kBandwidthKHz,
-                             pager::modeSF(cfg.mode), pager::kCodingRate, pager::kSyncWord,
-                             cfg.power, pager::modePreambleSymbols(cfg.mode),
+                             pager::modeSF(cfg.modem.mode), cfg.modem.cr, pager::kSyncWord,
+                             cfg.power, pager::preambleSymbols(cfg.modem),
                              pager::kTcxoVoltage, false);
     if (st == RADIOLIB_ERR_NONE) st = radio.setDio2AsRfSwitch(true);
-    if (st == RADIOLIB_ERR_NONE) st = pager::configureRadio(radio, cfg.freqKHz, cfg.mode, cfg.power);
+    if (st == RADIOLIB_ERR_NONE) st = pager::configureRadio(radio, cfg.freqKHz, cfg.modem, cfg.power);
     if (st != RADIOLIB_ERR_NONE) {
         historyHead = 0;
         historyCount = 1;
@@ -745,7 +745,7 @@ void setup() {
         char msg[200];  // Cyrillic takes two bytes a letter
         snprintf(msg, sizeof(msg), "Настройки из прошивки применены: имя %s, %lu.%03lu МГц, %s, %d дБм",
                  cfg.name[0] ? cfg.name : "-", (unsigned long)(cfg.freqKHz / 1000),
-                 (unsigned long)(cfg.freqKHz % 1000), pager::modeName(cfg.mode), cfg.power);
+                 (unsigned long)(cfg.freqKHz % 1000), pager::modeName(cfg.modem.mode), cfg.power);
         addLocalMessage(msg);
     }
     // Keep the boot screen up for a moment before the first real screen.

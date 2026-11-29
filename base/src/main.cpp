@@ -21,7 +21,8 @@
 //   GET  /api/settings   all settings (WiFi password excluded)
 //   POST /api/settings   any subset of: base_name, wifi_ssid, wifi_pass, ip_mode
 //                        ("dhcp" or "static"), ip, gateway, netmask, dns, region,
-//                        freq (MHz), mode, power (dBm), key ("" makes a new one),
+//                        freq (MHz), mode, cr (5..8), wake_ms (0/1000/2000/4000),
+//                        power (dBm), key ("" makes a new one),
 //                        hostname, timezone,
 //                        api_token, mqtt_host, mqtt_port, mqtt_user, mqtt_pass,
 //                        mqtt_topic
@@ -175,6 +176,12 @@ struct {
     String region = regions::kDefaultRegion;
     uint32_t freqKHz = pager::kDefaultFreqKHz;
     int mode = pager::kDefaultMode;
+    int cr = pager::kDefaultCr;
+    int wakeMs = 0;
+    // Bumped whenever a setting pagers must share changes (frequency, mode,
+    // coding rate, wake interval, key); pagers released under an older value
+    // need a new release.
+    uint32_t radioRev = 1;
     int power = pager::kDefaultTxPowerDbm;
     bool keySet = false;  // false: pager::kDefaultKey
     uint8_t key[pager::kKeyLen] = {};
@@ -221,7 +228,7 @@ struct Outgoing {
     int tries = 0;
     uint32_t deadline = 0;
     uint32_t created = 0;  // unix time, 0 if the clock was unknown
-    char text[pager::kMaxPayload + 1] = {};
+    char text[pager::kMaxTextUtf8 + 1] = {};  // UTF-8; on air at most kMaxPayload bytes
 };
 // Flushed to flash from loop(): a new message at once, state changes at most
 // every kMessagesSaveMs (the whole log is rewritten each time).
@@ -251,6 +258,7 @@ struct PagerInfo {
     char reported[pager::kMaxName + 1] = "";  // what the pager itself calls itself
     int16_t rssi = 0;
     uint16_t batteryMv = 0;  // from its last ACK/READ/TIMEREQ, 0 if unknown
+    uint32_t releasedRev = 0;  // cfg.radioRev when its firmware was released, 0 if unknown
     uint32_t lastSeen = 0;  // unix time of the last packet, 0 if unknown
     uint32_t lastSeenMs = 0;
     bool seen = false;  // heard since boot
@@ -376,6 +384,7 @@ void savePagers() {
         o["name"] = p.name;
         o["reported"] = p.reported;
         o["last_seen"] = p.lastSeen;
+        o["rev"] = p.releasedRev;
     }
     if (!writeJsonFile(kPagersFile, doc)) Serial.println("pagers: save failed");
     pagersDirty = false;
@@ -395,6 +404,7 @@ void loadPagers() {
         copyUtf8(p.name, sizeof(p.name), o["name"] | "");
         copyUtf8(p.reported, sizeof(p.reported), o["reported"] | "");
         p.lastSeen = o["last_seen"] | 0;
+        p.releasedRev = o["rev"] | 0;
     }
 }
 
@@ -504,6 +514,11 @@ void loadSettings() {
     if (!pager::validPower(cfg.power)) cfg.power = pager::kDefaultTxPowerDbm;
     cfg.mode = prefs.getInt("mode", pager::kDefaultMode);
     if (cfg.mode < 0 || cfg.mode >= pager::kModeCount) cfg.mode = pager::kDefaultMode;
+    cfg.cr = prefs.getInt("cr", pager::kDefaultCr);
+    if (!pager::validCr(cfg.cr)) cfg.cr = pager::kDefaultCr;
+    cfg.wakeMs = prefs.getInt("wake_ms", 0);
+    if (!pager::validWake(cfg.wakeMs)) cfg.wakeMs = 0;
+    cfg.radioRev = prefs.getUInt("radio_rev", 1);
     cfg.region = prefs.getString("region", regions::kDefaultRegion);
     if (!regions::find(cfg.region.c_str())) cfg.region = regions::kDefaultRegion;
     // Never run outside the plan: a frequency from older firmware or another
@@ -545,10 +560,18 @@ void loadSettings() {
     cfg.dns = prefs.getString("dns", "");
 }
 
+pager::Modem modem() {
+    pager::Modem m;
+    m.mode = cfg.mode;
+    m.cr = cfg.cr;
+    m.wakeMs = cfg.wakeMs;
+    return m;
+}
+
 void applyRadioConfig() {
     cipher.setKey(cfg.keySet ? cfg.key : pager::kDefaultKey);
     radio.standby();
-    pager::configureRadio(radio, cfg.freqKHz, cfg.mode, cfg.power);
+    pager::configureRadio(radio, cfg.freqKHz, modem(), cfg.power);
 }
 
 void applyTimezone() {
@@ -972,8 +995,7 @@ void transmit(Outgoing& m) {
     pkt.src = myId;
     pkt.seq = m.seq;
     pkt.nonce = esp_random();
-    pkt.len = strlen(m.text);
-    memcpy(pkt.payload, m.text, pkt.len);
+    pkt.len = pager::encodeText(m.text, pkt.payload, pager::kMaxPayload);
     // NOTE: transmit() blocks for ~1.2 s and the web server stalls meanwhile.
     // startTransmit() plus the TX-done IRQ would avoid that.
     radioSend(pkt);
@@ -983,7 +1005,7 @@ void transmit(Outgoing& m) {
     if (m.tries == 1) messageChanged(m);
     // Pagers ACK a broadcast in random slots, so wait for the last slot.
     // Jitter keeps two colliding senders from colliding again on every retry.
-    uint32_t slot = pager::ackSlotMs(cfg.mode);
+    uint32_t slot = pager::ackSlotMs(modem());
     uint32_t wait = slot + kAckMarginMs + esp_random() % 1500;
     if (m.dst == pager::kBroadcast) wait += (pager::kBroadcastAckSlots - 1) * slot;
     m.deadline = millis() + wait;
@@ -1050,7 +1072,13 @@ uint16_t enqueue(uint16_t dst, const char* text) {
     m.seq = seq;
     m.dst = dst;
     m.created = nowUnix();
-    copyUtf8(m.text, sizeof(m.text), text);
+    // Cut where the on-air encoding reaches the payload limit.
+    static uint8_t scratch[pager::kMaxPayload];
+    size_t used = 0;
+    pager::encodeText(text, scratch, sizeof(scratch), &used);
+    used = min(used, sizeof(m.text) - 1);
+    memcpy(m.text, text, used);
+    m.text[used] = 0;
     messageChanged(m);
     messagesUrgent = true;  // a queued message must survive a power cut
     return seq;
@@ -1204,7 +1232,7 @@ void handlePacket() {
         if (timeValid() && !timeReply.pending) {
             timeReply.pending = true;
             timeReply.dst = pkt.src;
-            timeReply.at = millis() + (esp_random() % pager::kBroadcastAckSlots) * pager::timeSlotMs(cfg.mode);
+            timeReply.at = millis() + (esp_random() % pager::kBroadcastAckSlots) * pager::timeSlotMs(modem());
         }
         return;
     }
@@ -1326,7 +1354,7 @@ void runScan() {
     scanChannelNow = -1;
     scanState = ScanState::Done;
     radio.standby();
-    pager::configureRadio(radio, cfg.freqKHz, cfg.mode, cfg.power);
+    pager::configureRadio(radio, cfg.freqKHz, modem(), cfg.power);
     radioIrq = false;
     setStatus("скан готов");
     draw();
@@ -1391,7 +1419,7 @@ void apiSend() {
     JsonDocument resp;
     resp["seq"] = seq;
     resp["state"] = "queued";
-    resp["truncated"] = strlen(text) > pager::kMaxPayload;
+    resp["truncated"] = pager::encodedTextLen(text) > pager::kMaxPayload;
     sendJson(202, resp);
 }
 
@@ -1448,6 +1476,7 @@ void pagersJson(JsonArray arr) {
         }
         if (p.lastSeen) o["last_seen"] = p.lastSeen;
         if (p.batteryMv) o["battery_mv"] = p.batteryMv;
+        if (p.releasedRev && p.releasedRev != cfg.radioRev) o["outdated"] = true;
     }
 }
 
@@ -1615,6 +1644,9 @@ void settingsJson(JsonDocument& doc) {
     doc["power_min"] = pager::kTxPowerMinDbm;
     doc["power_max"] = pager::kTxPowerMaxDbm;
     doc["mode"] = cfg.mode;
+    doc["cr"] = cfg.cr;
+    doc["wake_ms"] = cfg.wakeMs;
+    doc["radio_rev"] = cfg.radioRev;
     JsonArray modes = doc["modes"].to<JsonArray>();
     for (int m = 0; m < pager::kModeCount; m++) {
         JsonObject o = modes.add<JsonObject>();
@@ -1651,12 +1683,21 @@ int applySettings(JsonObjectConst req, const char*& err) {
     JsonVariantConst pw = req["power"];
     JsonVariantConst k = req["key"];
     // The scan serves HTTP between measurements; retuning now would spoil it.
-    if ((!fq.isNull() || !md.isNull() || !pw.isNull() || !k.isNull()) &&
+    if ((!fq.isNull() || !md.isNull() || !pw.isNull() || !k.isNull() || !req["cr"].isNull() ||
+         !req["wake_ms"].isNull()) &&
         (scanState == ScanState::Queued || scanState == ScanState::Running)) {
         return settingsError(err, 409, "frequency scan in progress");
     }
     if (!md.isNull() && (!md.is<int>() || md.as<int>() < 0 || md.as<int>() >= pager::kModeCount)) {
         return settingsError(err, 400, "mode must be 0..3");
+    }
+    JsonVariantConst crv = req["cr"];
+    JsonVariantConst wk = req["wake_ms"];
+    if (!crv.isNull() && (!crv.is<int>() || !pager::validCr(crv.as<int>()))) {
+        return settingsError(err, 400, "cr must be 5..8 (coding rate 4/5..4/8)");
+    }
+    if (!wk.isNull() && (!wk.is<int>() || !pager::validWake(wk.as<int>()))) {
+        return settingsError(err, 400, "wake_ms must be 0, 1000, 2000 or 4000");
     }
     if (!pw.isNull() && (!pw.is<int>() || !pager::validPower(pw.as<int>()))) {
         return settingsError(err, 400, "power must be -9..22 dBm");
@@ -1796,7 +1837,9 @@ int applySettings(JsonObjectConst req, const char*& err) {
         cfg.region = region->id;
         prefs.putString("region", cfg.region);
     }
+    bool sharedChanged = false;  // pagers must be released again
     if (!fq.isNull()) {
+        sharedChanged |= cfg.freqKHz != freqKHz;
         cfg.freqKHz = freqKHz;
         prefs.putUInt("freq_khz", cfg.freqKHz);
         radioChanged = true;
@@ -1807,20 +1850,40 @@ int applySettings(JsonObjectConst req, const char*& err) {
         radioChanged = true;
     }
     if (!md.isNull()) {
+        sharedChanged |= cfg.mode != md.as<int>();
         cfg.mode = md.as<int>();
         prefs.putInt("mode", cfg.mode);
         radioChanged = true;
     }
+    if (!crv.isNull()) {
+        sharedChanged |= cfg.cr != crv.as<int>();
+        cfg.cr = crv.as<int>();
+        prefs.putInt("cr", cfg.cr);
+        radioChanged = true;
+    }
+    if (!wk.isNull()) {
+        sharedChanged |= cfg.wakeMs != wk.as<int>();
+        cfg.wakeMs = wk.as<int>();
+        prefs.putInt("wake_ms", cfg.wakeMs);
+        radioChanged = true;
+    }
     if (!k.isNull()) {
         // An empty key means "make a new random one", not the shared default.
+        uint8_t old[pager::kKeyLen];
+        memcpy(old, cfg.key, sizeof(old));
         if (*k.as<const char*>()) {
             memcpy(cfg.key, key, sizeof(key));
         } else {
             esp_fill_random(cfg.key, sizeof(cfg.key));
         }
+        sharedChanged |= memcmp(old, cfg.key, sizeof(old)) != 0;
         cfg.keySet = true;
         prefs.putBytes("key", cfg.key, sizeof(cfg.key));
         radioChanged = true;
+    }
+    if (sharedChanged) {
+        cfg.radioRev++;
+        prefs.putUInt("radio_rev", cfg.radioRev);
     }
     if (req["wifi_ssid"].is<const char*>()) {
         cfg.wifiSsid = req["wifi_ssid"].as<const char*>();
@@ -1982,6 +2045,8 @@ void apiExport() {
     st["region"] = cfg.region;
     st["freq"] = freq;
     st["mode"] = cfg.mode;
+    st["cr"] = cfg.cr;
+    st["wake_ms"] = cfg.wakeMs;
     st["power"] = cfg.power;
     char key[2 * pager::kKeyLen + 1] = "";
     if (cfg.keySet) pager::formatKey(cfg.key, key);
@@ -2039,10 +2104,11 @@ void apiImport() {
 
 // Settings text in the key=value format the pager parses (config.cpp).
 String pagerConfigText(const char* name) {
-    char buf[200], key[2 * pager::kKeyLen + 1] = "";
+    char buf[240], key[2 * pager::kKeyLen + 1] = "";
     if (cfg.keySet) pager::formatKey(cfg.key, key);
-    snprintf(buf, sizeof(buf), "name=%s\nfreq=%lu.%03lu\npower=%d\nmode=%d\nkey=%s\n", name,
-             (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000), cfg.power, cfg.mode, key);
+    snprintf(buf, sizeof(buf), "name=%s\nfreq=%lu.%03lu\npower=%d\nmode=%d\ncr=%d\nwake=%d\nkey=%s\n", name,
+             (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000), cfg.power, cfg.mode, cfg.cr,
+             cfg.wakeMs, key);
     return buf;
 }
 
@@ -2077,11 +2143,12 @@ void apiPagerRelease() {
     PagerInfo* existing = findPagerByName(name.c_str());
     if (!existing) {
         if (const char* err = checkPagerName(name.c_str(), nullptr)) return sendError(400, err);
-        PagerInfo* p = allocPager();
-        p->used = true;
-        copyUtf8(p->name, sizeof(p->name), name.c_str());
-        savePagers();
+        existing = allocPager();
+        existing->used = true;
+        copyUtf8(existing->name, sizeof(existing->name), name.c_str());
     }
+    existing->releasedRev = cfg.radioRev;
+    savePagers();
 
     static uint8_t page[pager::kProvisionPage];
     memset(page, 0xFF, sizeof(page));
@@ -2168,7 +2235,7 @@ void handleSerial() {
         char c = Serial.read();
         if (c == '\r') continue;
         if (c != '\n') {
-            if (serialLine.length() < pager::kMaxPayload + pager::kMaxName + 2) serialLine += c;
+            if (serialLine.length() < pager::kMaxTextUtf8 + pager::kMaxName + 2) serialLine += c;
             continue;
         }
         serialLine.trim();
@@ -2233,11 +2300,11 @@ void setup() {
     splash("радио");
     loraSpi.begin(kLoraSck, kLoraMiso, kLoraMosi, kLoraNss);
     int16_t st = radio.begin(pager::freqMHz(cfg.freqKHz), pager::kBandwidthKHz,
-                             pager::modeSF(cfg.mode), pager::kCodingRate, pager::kSyncWord,
-                             cfg.power, pager::modePreambleSymbols(cfg.mode),
+                             pager::modeSF(cfg.mode), cfg.cr, pager::kSyncWord,
+                             cfg.power, pager::preambleSymbols(modem()),
                              pager::kTcxoVoltage, false);
     if (st == RADIOLIB_ERR_NONE) st = radio.setDio2AsRfSwitch(true);
-    if (st == RADIOLIB_ERR_NONE) st = pager::configureRadio(radio, cfg.freqKHz, cfg.mode, cfg.power);
+    if (st == RADIOLIB_ERR_NONE) st = pager::configureRadio(radio, cfg.freqKHz, modem(), cfg.power);
     if (st != RADIOLIB_ERR_NONE) {
         setStatus("радио: ошибка %d", st);
         statusUntil = UINT32_MAX / 2 + millis();  // keep it on screen

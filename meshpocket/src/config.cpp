@@ -84,7 +84,23 @@ bool parseConfig(const char* text, size_t len, Config& out, char* err, size_t er
                 snprintf(err, errLen, "mode: 0..%d", pager::kModeCount - 1);
                 return false;
             }
-            cfg.mode = m;
+            cfg.modem.mode = m;
+        } else if (strcmp(key, "cr") == 0) {
+            char* end;
+            long cr = strtol(val, &end, 10);
+            if (!*val || *end || !pager::validCr(cr)) {
+                snprintf(err, errLen, "cr: %d..%d", pager::kCrMin, pager::kCrMax);
+                return false;
+            }
+            cfg.modem.cr = cr;
+        } else if (strcmp(key, "wake") == 0) {
+            char* end;
+            long w = strtol(val, &end, 10);
+            if (!*val || *end || !pager::validWake(w)) {
+                snprintf(err, errLen, "wake: 0, 1000, 2000 или 4000");
+                return false;
+            }
+            cfg.modem.wakeMs = w;
         } else if (strcmp(key, "key") == 0) {
             if (!*val) {
                 cfg.keySet = false;
@@ -127,6 +143,9 @@ size_t formatConfig(const Config& cfg, char* buf, size_t cap) {
                      "#   0 = быстрый (SF7), 1 = средний (SF9), 2 = дальний (SF11),\r\n"
                      "#   3 = максимальный (SF12, дальше всего, но приём тратит в ~4 раза больше)\r\n"
                      "mode=%d\r\n"
+                     "# cr: кодирование 4/5..4/8 (5..8), wake: интервал пробуждения, мс (0 = авто)\r\n"
+                     "cr=%d\r\n"
+                     "wake=%d\r\n"
                      "#\r\n"
                      "# key: 32 hex-символа, тот же, что на базе.\r\n"
                      "# Пусто: общий ключ по умолчанию, сообщения может прочитать кто угодно.\r\n"
@@ -134,7 +153,7 @@ size_t formatConfig(const Config& cfg, char* buf, size_t cap) {
                      (unsigned)pager::kMaxName, cfg.name, pager::freqMHz(pager::kFreqMinKHz),
                      pager::freqMHz(pager::kFreqMaxKHz), (unsigned long)(cfg.freqKHz / 1000),
                      (unsigned long)(cfg.freqKHz % 1000), pager::kTxPowerMinDbm, pager::kTxPowerMaxDbm, cfg.power,
-                     cfg.mode, key);
+                     cfg.modem.mode, cfg.modem.cr, cfg.modem.wakeMs, key);
     return n < 0 ? 0 : min((size_t)n, cap - 1);
 }
 

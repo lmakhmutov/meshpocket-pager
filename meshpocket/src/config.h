@@ -11,7 +11,7 @@
 struct Config {
     char name[pager::kMaxName + 1] = "";
     uint32_t freqKHz = pager::kDefaultFreqKHz;
-    int mode = pager::kDefaultMode;
+    pager::Modem modem;  // mode, coding rate, wake interval
     int power = pager::kDefaultTxPowerDbm;
     bool keySet = false;  // false: pager::kDefaultKey is in use
     uint8_t key[pager::kKeyLen] = {};

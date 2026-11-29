@@ -17,7 +17,7 @@
     "table{width:100%;border-collapse:collapse;font-size:.9em}"                                         \
     "td,th{padding:6px 4px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}"            \
     ".queued,.sending{color:#a16207}.delivered{color:#2563eb}.read{color:#15803d}.failed{color:#b91c1c}" \
-    ".err{color:#b91c1c;min-height:1.2em}#nets button{text-align:left;background:#fff;color:#222;border:1px solid #bbb}.ok{color:#15803d}.note{color:#666;font-size:.85em}"           \
+    ".err{color:#b91c1c;min-height:1.2em}#nets button{text-align:left;background:#fff;color:#222;border:1px solid #bbb}.fw{display:flex;gap:4px;align-items:center;flex:1;min-width:0}.fw>input,.fw>select{flex:1;min-width:0}.hb{background:#e5e7eb;color:#222;border-radius:50%;width:28px;height:28px;padding:0;flex:none;font-weight:bold}.help{background:#eef4ff;border-left:3px solid #2563eb;padding:6px 8px;font-size:.85em;color:#333}.row>.help{flex-basis:100%}[hidden]{display:none!important}.ok{color:#15803d}.note{color:#666;font-size:.85em}"           \
     "#cnt{color:#666;font-size:.85em;text-align:right}#cnt.over{color:#b91c1c}a{color:#2563eb}"         \
     "</style>"
 
@@ -36,7 +36,7 @@ const char kWebPage[] PROGMEM = R"HTML(<!doctype html>
 <h1 id="h">Pager base</h1><div id="st">...</div>
 
 <form id="f">
-<textarea id="text" placeholder="Сообщение" required></textarea><div id="cnt">0/200 байт</div>
+<textarea id="text" placeholder="Сообщение" required></textarea><div id="cnt">0/200 символов</div>
 <input id="to" list="pl" placeholder="Кому: имя или ID (пусто: всем)">
 <datalist id="pl"></datalist>
 <button>Отправить</button><div id="err" class="err"></div>
@@ -53,8 +53,17 @@ const char kWebPage[] PROGMEM = R"HTML(<!doctype html>
 const names={queued:"в очереди",sending:"отправка",delivered:"доставлено",read:"прочитано",failed:"нет ответа"};
 function who(id,name){return esc(name||id)}
 // The pager limit is in UTF-8 bytes; Cyrillic letters take two each.
-function bytes(){return new TextEncoder().encode($("text").value).length}
-$("text").oninput=()=>{const n=bytes();$("cnt").textContent=n+"/200 байт";$("cnt").className=n>200?"over":""};
+// Bytes on air (pager_proto.h encodeText): ASCII and Russian letters take one
+// byte, any other character one plus its UTF-8 length.
+function bytes(){
+ let n=0;
+ for(const ch of $("text").value){
+  const c=ch.codePointAt(0);
+  n+=c<128||(c>=0x410&&c<=0x44F)||c===0x401||c===0x451?1:1+new TextEncoder().encode(ch).length;
+ }
+ return n;
+}
+$("text").oninput=()=>{const n=bytes();$("cnt").textContent=n+"/200 символов";$("cnt").className=n>200?"over":""};
 async function refresh(){
  try{
   const s=await get("/api/status");
@@ -70,7 +79,8 @@ async function refresh(){
    $("pagers").innerHTML=p.map(x=>{
     const seen=x.seen_s_ago!=null?Math.round(x.seen_s_ago/60)+" мин назад":x.last_seen?new Date(x.last_seen*1000).toLocaleString():x.id?"давно":"-";
     const ref=esc(x.id||x.name);
-    return `<tr><td>${esc(x.name||"-")}${x.reported?`<br><span class="note">на пейджере: ${esc(x.reported)}</span>`:""}</td>`+
+    return `<tr><td>${esc(x.name||"-")}${x.reported?`<br><span class="note">на пейджере: ${esc(x.reported)}</span>`:""}`+
+     (x.outdated?`<br><span class="failed">нужно перевыпустить</span>`:"")+`</td>`+
      `<td>${x.id||'<span class="note">ждёт подключения</span>'}</td><td>${x.rssi!=null?x.rssi+" dBm":"-"}</td>`+
      // Under ~3.5 V a Li-ion cell is nearly empty.
      `<td${x.battery_mv&&x.battery_mv<3500?' class="failed"':""}>${x.battery_mv?(x.battery_mv/1000).toFixed(2)+" В"+(x.battery_mv<3500?" (разряжен)":""):"-"}</td><td>${seen}</td>`+
@@ -99,7 +109,7 @@ function deletePager(ref,bound,name){
 }
 $("f").onsubmit=async e=>{
  e.preventDefault();$("err").textContent="";
- if(bytes()>200){$("err").textContent="Слишком длинно: больше 200 байт";return}
+ if(bytes()>200){$("err").textContent="Слишком длинно: больше 200 символов (эмодзи и редкие знаки считаются за несколько)";return}
  const body={text:$("text").value};if($("to").value)body.to=$("to").value;
  const [r,j]=await post("/api/send",body);
  if(r.ok){$("text").value="";$("text").oninput()}else $("err").textContent=j.error||r.status;
@@ -116,14 +126,14 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 
 <h2>Wi-Fi</h2>
 <div class="box">
-<div class="row"><input id="ssid" placeholder="Сеть (SSID)"><button class="sec" id="wscan" type="button">Найти сети</button></div>
+<div class="row"><input id="ssid" data-help="Имя домашней Wi-Fi сети, к которой подключится база. Нажми &quot;Найти сети&quot; и выбери из списка, или впиши вручную." placeholder="Сеть (SSID)"><button class="sec" id="wscan" type="button">Найти сети</button></div>
 <div id="nets" class="box"></div>
-<input id="wpass" type="password" placeholder="Пароль Wi-Fi (пусто: оставить сохранённый)">
+<input id="wpass" data-help="Пароль этой сети. Пустое поле оставляет сохранённый пароль; для сети без пароля поставь галочку ниже." type="password" placeholder="Пароль Wi-Fi (пусто: оставить сохранённый)">
 <label class="note"><input id="wopen" type="checkbox"> открытая сеть без пароля</label>
-<select id="ipmode"><option value="dhcp">IP-адрес автоматически (DHCP)</option><option value="static">Статический IP</option></select>
+<select id="ipmode" data-help="DHCP: роутер сам выдаст базе адрес (смотри его на экране базы). Статический: адрес всегда один и тот же, удобно для закладок и MQTT. Если ошибёшься, удержи PRG 10 секунд, вернётся DHCP."><option value="dhcp">IP-адрес автоматически (DHCP)</option><option value="static">Статический IP</option></select>
 <div id="ipbox" class="box" hidden>
-<div class="row"><input id="sip" placeholder="IP (192.168.1.50)"><input id="sgw" placeholder="Шлюз (192.168.1.1)"></div>
-<div class="row"><input id="smask" placeholder="Маска (255.255.255.0)"><input id="sdns" placeholder="DNS (пусто: шлюз)"></div>
+<div class="row"><input id="sip" data-help="Постоянный адрес базы в домашней сети, вне диапазона, который раздаёт DHCP роутера." placeholder="IP (192.168.1.50)"><input id="sgw" data-help="Адрес роутера (обычно 192.168.1.1 или 192.168.0.1). Должен быть в той же подсети, что и IP базы." placeholder="Шлюз (192.168.1.1)"></div>
+<div class="row"><input id="smask" data-help="Маска подсети, почти всегда 255.255.255.0." placeholder="Маска (255.255.255.0)"><input id="sdns" data-help="DNS-сервер для имён (NTP, MQTT по имени). Пусто: используется роутер." placeholder="DNS (пусто: шлюз)"></div>
 <div class="note">Если ошибся и база пропала из сети: удержи PRG 10 секунд, вернётся DHCP и откроется точка доступа.</div>
 </div>
 <button id="wsave" type="button">Сохранить и подключиться</button>
@@ -132,11 +142,13 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 
 <h2>Радио</h2>
 <div class="box">
-<select id="region"></select>
-<div class="row"><select id="chan"></select><input id="freq" placeholder="Частота, МГц (869.525)" inputmode="decimal" hidden>
+<select id="region" data-help="Страна или набор правил для радио. От него зависят доступные каналы и потолок мощности на каждом. &quot;Без ограничений&quot;: любая частота 863-870 МГц, за законность отвечаешь сам."></select>
+<div class="row"><select id="chan" data-help="Частота связи. Должна совпадать на всех базах и пейджерах; после смены пейджеры нужно перевыпустить. Самые тихие каналы подскажет &quot;Сканировать эфир&quot;."></select><input id="freq" data-help="Частота связи в МГц (863.063-869.937). Должна совпадать на всех базах и пейджерах; после смены пейджеры нужно перевыпустить." placeholder="Частота, МГц (869.525)" inputmode="decimal" hidden>
 <button class="sec" id="scan" type="button">Сканировать эфир</button></div>
-<select id="mode"></select>
-<input id="power" type="number" step="1" placeholder="Мощность, дБм">
+<select id="mode" data-help="Скорость против дальности (SF). Быстрый: короткие пакеты, ближняя связь. Максимальный: примерно вдвое дальше среднего, но пакет до 10 с в эфире и приём на пейджере тратит в ~4 раза больше. Общий для всех: после смены перевыпусти пейджеры."></select>
+<select id="cr" data-help="Избыточность для исправления ошибок. 4/5: самые короткие пакеты, 4/8: самые помехоустойчивые и на ~60% длиннее. Общий для всех: после смены перевыпусти пейджеры."><option value="5">Кодирование 4/5 (быстрее)</option><option value="6">Кодирование 4/6</option><option value="7">Кодирование 4/7</option><option value="8">Кодирование 4/8 (надёжнее)</option></select>
+<select id="wake" data-help="Как часто пейджер просыпается послушать эфир. Реже (4 с): пейджер тратит меньше батареи, но сообщение идёт на несколько секунд дольше и занимает эфир дольше. Авто: 1 с на быстрых режимах, 1.5-2 с на дальних. Общий для всех: после смены перевыпусти пейджеры."><option value="0">Пробуждение пейджера: авто</option><option value="1000">Пробуждение раз в 1 с (быстрее доставка)</option><option value="2000">Пробуждение раз в 2 с</option><option value="4000">Пробуждение раз в 4 с (экономнее батарея)</option></select>
+<input id="power" data-help="Мощность передатчика базы в дБм (14 дБм = 25 мВт). Больше: дальше, но выше расход и помехи соседям. Потолок зависит от канала и региона. Пейджер получает эту же мощность при выпуске." type="number" step="1" placeholder="Мощность, дБм">
 <div id="chinfo" class="note"></div>
 <div class="note">Регион задаёт список каналов и потолок мощности на каждом; скан идёт по каналам региона.
 "Без ограничений": любая частота 863-870 МГц и до 22 дБм, за законность отвечаешь сам. Частота и режим должны
@@ -146,7 +158,7 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 +2.5 дБ, максимальный против среднего примерно вдвое дальше на открытой местности.</div>
 <div id="scanst" class="note"></div>
 <table id="scant" hidden><thead><tr><th>МГц</th><th>Шум ср.</th><th>Пик</th><th>LoRa</th><th></th></tr></thead><tbody id="scanr"></tbody></table>
-<div class="row"><input id="key" placeholder="Ключ: 32 hex (пусто: сгенерировать новый)" maxlength="32"><button class="sec" id="gen" type="button">Сгенерировать</button></div>
+<div class="row"><input id="key" data-help="Ключ шифрования сети (32 hex-символа). Без него сообщения не прочитать и не подделать. Общий для всех: после смены перевыпусти пейджеры. Пустое поле: база сгенерирует новый." placeholder="Ключ: 32 hex (пусто: сгенерировать новый)" maxlength="32"><button class="sec" id="gen" type="button">Сгенерировать</button></div>
 <button id="rsave" type="button">Сохранить радио</button>
 <div id="rmsg" class="err"></div>
 <div class="note">Частота, режим и ключ должны совпадать на всех базах и пейджерах. Пейджер получает их с прошивкой, выпущенной базой (раздел ниже).
@@ -155,7 +167,7 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 
 <h2>Выпуск пейджера</h2>
 <div class="box">
-<input id="pname" placeholder="Имя пейджера (до 16 байт, кириллица по 2 байта)">
+<input id="pname" data-help="Имя нового пейджера: его увидишь на экране пейджера, в списке пейджеров и сможешь слать ему сообщения по имени. До 16 байт (8 русских букв)." placeholder="Имя пейджера (до 16 байт, кириллица по 2 байта)">
 <button id="pfw" type="button">Скачать прошивку с настройками</button>
 <div id="pmsg" class="err"></div>
 <div class="note">В прошивку вшиваются имя и сохранённые настройки радио этой базы (частота, режим, мощность, ключ),
@@ -167,9 +179,9 @@ meshpocket-configured.uf2. Пейджер прошьётся, покажет "Н
 
 <h2>MQTT</h2>
 <div class="box">
-<div class="row"><input id="mhost" placeholder="Брокер (пусто: MQTT выключен)"><input id="mport" type="number" placeholder="Порт (1883)"></div>
-<div class="row"><input id="muser" placeholder="Логин (необязательно)"><input id="mpass" type="password" placeholder="Пароль (пусто: оставить)"></div>
-<input id="mtopic" placeholder="Префикс топиков (пусто: pager/<ID базы>)">
+<div class="row"><input id="mhost" data-help="Адрес MQTT-брокера (например, Home Assistant или Mosquitto). Пусто: MQTT выключен." placeholder="Брокер (пусто: MQTT выключен)"><input id="mport" data-help="Порт брокера, обычно 1883." type="number" placeholder="Порт (1883)"></div>
+<div class="row"><input id="muser" data-help="Логин на брокере, если он требует авторизацию." placeholder="Логин (необязательно)"><input id="mpass" data-help="Пароль на брокере. Пустое поле оставляет сохранённый." type="password" placeholder="Пароль (пусто: оставить)"></div>
+<input id="mtopic" data-help="Начало всех топиков базы. Пусто: pager/<ID базы>. Отправка сообщений: <префикс>/send." placeholder="Префикс топиков (пусто: pager/<ID базы>)">
 <button id="msave" type="button">Сохранить MQTT</button>
 <div id="mmsg" class="err"></div>
 <div class="note">Отправка: публикуй в &lt;префикс&gt;/send JSON {"text":"...","to":"Маша"} или просто текст (всем).
@@ -191,9 +203,9 @@ meshpocket-configured.uf2. Пейджер прошьётся, покажет "Н
 <div class="box">
 <div class="row"><div id="btime" class="note" style="align-self:center">Время базы: ...</div>
 <button class="sec" id="tsync" type="button">Взять время с этого устройства</button></div>
-<input id="bname" placeholder="Имя базы (видно в вебе и MQTT), например Кухня">
-<input id="host" placeholder="Имя хоста (pager-base)">
-<select id="tz">
+<input id="bname" data-help="Имя этой базы, чтобы различать несколько баз: в заголовке страницы, в API и MQTT." placeholder="Имя базы (видно в вебе и MQTT), например Кухня">
+<input id="host" data-help="Имя в сети: база будет доступна как http://<имя>.local/. Латиница, цифры и дефис." placeholder="Имя хоста (pager-base)">
+<select id="tz" data-help="Часовой пояс для часов на базе и на пейджерах.">
 <option value="EET-2">Калининград (UTC+2)</option><option value="MSK-3">Москва (UTC+3)</option>
 <option value="SAMT-4">Самара (UTC+4)</option><option value="YEKT-5">Екатеринбург (UTC+5)</option>
 <option value="OMST-6">Омск (UTC+6)</option><option value="KRAT-7">Новосибирск, Красноярск (UTC+7)</option>
@@ -201,14 +213,24 @@ meshpocket-configured.uf2. Пейджер прошьётся, покажет "Н
 <option value="VLAT-10">Владивосток (UTC+10)</option><option value="MAGT-11">Магадан (UTC+11)</option>
 <option value="PETT-12">Камчатка (UTC+12)</option>
 </select>
-<input id="newtok" type="password" placeholder="Новый токен API (пусто: без токена)">
+<input id="newtok" data-help="Пароль для API и веб-страниц. Если задан, без него ничего не отправить и не настроить. Пусто: доступ без пароля для всех в сети." type="password" placeholder="Новый токен API (пусто: без токена)">
 <button id="bsave" type="button">Сохранить</button>
 <div id="bmsg" class="err"></div>
-<input id="tok" type="password" placeholder="Текущий токен API, если задан">
+<input id="tok" data-help="Если на базе уже задан токен, впиши его здесь, чтобы страница могла работать. Хранится только в этом браузере." type="password" placeholder="Текущий токен API, если задан">
 <div class="row"><button class="sec" id="reboot" type="button">Перезагрузить базу</button><a href="/" style="align-self:center">К сообщениям</a></div>
 </div>
 
 <script>)HTML" PAGE_COMMON_JS R"HTML(
+// "?" next to every field with data-help: tap to show the explanation.
+document.querySelectorAll("[data-help]").forEach(el=>{
+ const w=document.createElement("div");w.className="fw";w.hidden=el.hidden;
+ el.parentNode.insertBefore(w,el);w.appendChild(el);el.hidden=false;
+ const b=document.createElement("button");b.type="button";b.className="hb";b.textContent="?";b.title=el.dataset.help;
+ const box=document.createElement("div");box.className="help";box.hidden=true;box.textContent=el.dataset.help;
+ b.onclick=()=>{box.hidden=!box.hidden};w.appendChild(b);w.after(box);
+});
+// Shows or hides a field together with its "?" wrapper.
+function vis(id,show){const el=$(id),w=el.parentElement.classList.contains("fw")?el.parentElement:el;w.hidden=!show}
 try{$("tok").value=tok()}catch(e){}
 $("tok").onchange=()=>{try{localStorage.setItem("tok",$("tok").value)}catch(e){};load()};
 const netNames={connecting:"подключается",online:"подключена",ap:"точка доступа (сеть не подключена)",ap_trying:"подключается, точка доступа ещё работает",ap_linger:"подключена, точка доступа скоро выключится"};
@@ -230,7 +252,8 @@ async function load(){
   $("power").value=s.power;powerInfo();
   $("key").value=s.key;$("host").value=s.hostname;
   $("mode").innerHTML=s.modes.map((m,i)=>`<option value="${i}">Режим ${i}: ${m.name} (SF${m.sf})</option>`).join("");
-  $("mode").value=s.mode;
+  $("mode").value=s.mode;$("cr").value=s.cr;$("wake").value=s.wake_ms;
+  shared={freq:s.freq,mode:String(s.mode),cr:String(s.cr),wake:String(s.wake_ms),key:s.key};
   if(![...$("tz").options].some(o=>o.value==s.timezone))$("tz").add(new Option(s.timezone,s.timezone));
   $("tz").value=s.timezone;
  }
@@ -260,10 +283,16 @@ $("wsave").onclick=async()=>{
  msg("wmsg",r,j,"Сохранено. База подключается; новый IP будет на её экране. Точка доступа выключится через минуту после подключения.");
 };
 $("gen").onclick=()=>{const a=new Uint8Array(16);crypto.getRandomValues(a);$("key").value=[...a].map(b=>b.toString(16).padStart(2,"0")).join("")};
+let shared=null;  // shared radio settings as loaded, to warn before changing them
 $("rsave").onclick=async()=>{
+ const custom0=!curRegion().channels.length;
+ const now={freq:custom0?$("freq").value.trim():$("chan").value,mode:$("mode").value,cr:$("cr").value,wake:$("wake").value,key:$("key").value.trim()};
+ if(shared&&(now.freq!==shared.freq||now.mode!==shared.mode||now.cr!==shared.cr||now.wake!==shared.wake||now.key!==shared.key)&&
+  !confirm("Меняются общие настройки радио (частота, режим, кодирование, пробуждение или ключ). Пейджеры перестанут принимать сообщения, пока их не перевыпустишь в разделе \"Выпуск пейджера\". Сохранить?"))return;
  const custom=!curRegion().channels.length;
  const [r,j]=await post("/api/settings",{region:$("region").value,freq:custom?$("freq").value.trim():$("chan").value,
-  mode:+$("mode").value,power:+$("power").value,key:$("key").value.trim()});
+  mode:+$("mode").value,cr:+$("cr").value,wake_ms:+$("wake").value,power:+$("power").value,key:$("key").value.trim()});
+ if(r.ok){$("mode").innerHTML="";load()}  // reload the snapshot (and a generated key)
  msg("rmsg",r,j,"Сохранено. Перевыпусти прошивку пейджеров (раздел \"Выпуск пейджера\").");
 };
 $("bsave").onclick=async()=>{
@@ -324,7 +353,7 @@ let regionsData=[];
 function curRegion(){return regionsData.find(r=>r.id===$("region").value)||{channels:[]}}
 function fillChannels(freq){
  const r=curRegion(),custom=!r.channels.length;
- $("chan").hidden=custom;$("freq").hidden=!custom;
+ vis("chan",!custom);vis("freq",custom);
  if(custom){$("freq").value=freq||$("freq").value;}
  else{
   $("chan").innerHTML=r.channels.map(c=>`<option value="${c.freq}">${c.freq} МГц · до ${c.max_dbm} дБм${c.duty_pct?` · ${c.duty_pct}% эфира`:""}</option>`).join("");
