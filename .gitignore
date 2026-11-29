@@ -1,0 +1,4 @@
+.pio/
+.vscode/
+base/include/secrets.h
+out/

@@ -1,0 +1,7 @@
+{
+  "name": "pager_proto",
+  "version": "0.1.0",
+  "description": "Packet format and radio settings shared by the pager and the base",
+  "frameworks": "arduino",
+  "platforms": "*"
+}
