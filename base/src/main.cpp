@@ -20,8 +20,9 @@
 //   GET  /api/status     base ID, IP, queue length, time
 //   GET  /api/settings   all settings (WiFi password excluded)
 //   POST /api/settings   any subset of: base_name, wifi_ssid, wifi_pass, ip_mode
-//                        ("dhcp" or "static"), ip, gateway, netmask, dns, freq
-//                        (MHz), mode, power (dBm), key, hostname, timezone,
+//                        ("dhcp" or "static"), ip, gateway, netmask, dns, region,
+//                        freq (MHz), mode, power (dBm), key ("" makes a new one),
+//                        hostname, timezone,
 //                        api_token, mqtt_host, mqtt_port, mqtt_user, mqtt_pass,
 //                        mqtt_topic
 //
@@ -38,10 +39,9 @@
 //   POST /api/time       {"unix_ms": ...}: set the clock from the browser (no internet)
 //   GET  /api/export     all settings and the pager registry as a JSON file
 //   POST /api/import     the same JSON; applied, then the base reboots
-//   GET  /pager.uf2      pager firmware built together with this base firmware;
-//                        with ?name=... the base's radio settings and that name are
-//                        baked in (needs the API token if one is set) and the name
-//                        is registered
+//   GET  /pager.uf2      pager firmware built together with this base firmware
+//   POST /api/pager/release {"name"}: the same firmware with this base's radio
+//                        settings and that name baked in; registers the name
 //   POST /api/reboot
 // With an API token set, /api/* needs "Authorization: Bearer <token>".
 //
@@ -71,6 +71,7 @@
 #include <sys/time.h>
 
 #include "pager_proto.h"
+#include "regions.h"
 #include "web_page.h"
 
 namespace {
@@ -96,15 +97,16 @@ constexpr int kMaxPagers = 32;
 // neither names nor queued messages.
 constexpr const char* kPagersFile = "/pagers.json";
 constexpr const char* kMessagesFile = "/messages.json";
-// The scan steps through the whole band in 125 kHz channels on a grid that
-// contains the default 869.525 MHz.
+// The scan covers the region's channels, or for the custom region the whole
+// band in 125 kHz steps on a grid that contains the default 869.525 MHz.
 constexpr uint32_t kScanStepKHz = 125;
 constexpr uint32_t kScanStartKHz =
     pager::kDefaultFreqKHz - (pager::kDefaultFreqKHz - pager::kFreqMinKHz) / kScanStepKHz * kScanStepKHz;
-constexpr int kScanCount = (pager::kFreqMaxKHz - kScanStartKHz) / kScanStepKHz + 1;
+constexpr int kScanMax = (pager::kFreqMaxKHz - kScanStartKHz) / kScanStepKHz + 1;
 constexpr uint32_t kScanRssiMs = 300;  // per frequency: noise level
 constexpr uint32_t kScanCadMs = 300;   // per frequency: LoRa preamble detection
-inline uint32_t scanFreqKHz(int i) { return kScanStartKHz + i * kScanStepKHz; }
+uint32_t scanFreqs[kScanMax];
+int scanCount = 0;
 
 constexpr uint32_t kStaConnectMs = 30000;     // give up on the saved network after this
 constexpr uint32_t kStaRetryMs = 5 * 60000;   // retry it from AP mode while nobody is on the AP
@@ -149,6 +151,9 @@ volatile bool rtcNeedsWrite = false;  // set when the clock is synced, written i
 volatile bool radioIrq = false;
 uint16_t myId;
 uint16_t txSeq = 0;
+// seq for TIME and Env broadcasts, so their CTR counter blocks differ even if
+// two random nonces collide.
+uint16_t serviceSeq = 0;
 
 // Pager firmware embedded at build time (scripts/embed_pager.py).
 extern const uint8_t pagerUf2Start[] asm("_binary_embed_pager_uf2_start");
@@ -166,6 +171,7 @@ uint32_t mqttRetryMs = kMqttRetryMinMs;
 // Everything the user can change, kept in NVS.
 struct {
     String baseName;  // empty: "База <ID>"
+    String region = regions::kDefaultRegion;
     uint32_t freqKHz = pager::kDefaultFreqKHz;
     int mode = pager::kDefaultMode;
     int power = pager::kDefaultTxPowerDbm;
@@ -243,6 +249,7 @@ struct PagerInfo {
     char name[pager::kMaxName + 1] = "";
     char reported[pager::kMaxName + 1] = "";  // what the pager itself calls itself
     int16_t rssi = 0;
+    uint16_t batteryMv = 0;  // from its last ACK/READ/TIMEREQ, 0 if unknown
     uint32_t lastSeen = 0;  // unix time of the last packet, 0 if unknown
     uint32_t lastSeenMs = 0;
     bool seen = false;  // heard since boot
@@ -271,7 +278,7 @@ struct ScanResult {
 enum class ScanState { Idle, Queued, Running, Done };
 ScanState scanState = ScanState::Idle;
 int scanChannelNow = -1;
-ScanResult scanResults[kScanCount];
+ScanResult scanResults[kScanMax];
 
 // Copies at most cap-1 bytes without splitting a UTF-8 character.
 void copyUtf8(char* dst, size_t cap, const char* src) {
@@ -411,7 +418,7 @@ PagerInfo* allocPager() {
 
 // Records that a pager was heard; name is non-null when the packet carries
 // the pager's own name (TIMEREQ).
-void notePager(uint16_t id, int16_t rssi, const char* name) {
+void notePager(uint16_t id, int16_t rssi, const char* name, uint16_t batteryMv) {
     char clipped[pager::kMaxName + 1] = "";
     if (name) copyUtf8(clipped, sizeof(clipped), name);
 
@@ -439,6 +446,7 @@ void notePager(uint16_t id, int16_t rssi, const char* name) {
         pagersDirty = true;
     }
     p->rssi = rssi;
+    if (batteryMv) p->batteryMv = batteryMv;
     p->lastSeenMs = millis();
     p->seen = true;
     if (uint32_t t = nowUnix()) p->lastSeen = t;
@@ -495,7 +503,16 @@ void loadSettings() {
     if (!pager::validPower(cfg.power)) cfg.power = pager::kDefaultTxPowerDbm;
     cfg.mode = prefs.getInt("mode", pager::kDefaultMode);
     if (cfg.mode < 0 || cfg.mode >= pager::kModeCount) cfg.mode = pager::kDefaultMode;
+    cfg.region = prefs.getString("region", regions::kDefaultRegion);
+    if (!regions::find(cfg.region.c_str())) cfg.region = regions::kDefaultRegion;
     cfg.keySet = prefs.getBytes("key", cfg.key, sizeof(cfg.key)) == sizeof(cfg.key);
+    // No shared default key on the base: pagers get the key with their
+    // firmware, so a fresh base makes its own.
+    if (!cfg.keySet) {
+        esp_fill_random(cfg.key, sizeof(cfg.key));
+        prefs.putBytes("key", cfg.key, sizeof(cfg.key));
+        cfg.keySet = true;
+    }
     cfg.wifiSsid = prefs.getString("wifi_ssid", "");
     cfg.wifiPass = prefs.getString("wifi_pass", "");
     cfg.hostname = prefs.getString("hostname", "pager-base");
@@ -531,8 +548,12 @@ bool timeValid() { return time(nullptr) > 1700000000; }
 
 int drawnMinute = -1;
 
-// 64x32: big HH:MM on top, then the IP (or an event, or the AP name and
-// address in turn), then WiFi bars, the sensor reading and TX state.
+// 64x32. The top kOledTopMargin rows are hidden under a sticker on the
+// case. Then a big HH:MM with WiFi bars (or "AP") on its left and TX/Qn on
+// its right, and one text row: an event for a few seconds, else the AP name
+// and address in turn, else the IP and the sensor reading in turn.
+constexpr int kOledTopMargin = 5;
+
 void draw() {
     char clock[8] = "--:--";
     drawnMinute = -1;
@@ -544,29 +565,17 @@ void draw() {
         drawnMinute = lt.tm_hour * 60 + lt.tm_min;
     }
 
+    const int clockBase = kOledTopMargin + 16;  // logisoso16 digits are 16 px tall
+    const int textBase = clockBase + 8;         // 4x6 row, 2 px gap below the clock
+
     oled.clearBuffer();
     oled.setFont(u8g2_font_logisoso16_tn);
-    oled.drawStr((64 - oled.getStrWidth(clock)) / 2, 16, clock);
+    oled.drawStr((64 - oled.getStrWidth(clock)) / 2, clockBase, clock);
 
     oled.setFont(u8g2_font_4x6_t_cyrillic);
-    String row;
-    if ((int32_t)(millis() - statusUntil) < 0) {
-        row = status;
-    } else if (net == Net::ApLinger) {
-        row = WiFi.localIP().toString();
-    } else if (apActive()) {
-        row = (millis() / 3000) % 2 ? String(apSsid) : WiFi.softAPIP().toString();
-    } else if (WiFi.status() == WL_CONNECTED) {
-        row = WiFi.localIP().toString();
-    } else {
-        row = "нет сети";
-    }
-    oled.setCursor(max(0, (64 - (int)oled.getUTF8Width(row.c_str())) / 2), 24);  // long text: cut on the right
-    oled.print(row);
-
-    // WiFi: "AP", or three bars filled by signal strength.
+    // WiFi at the left of the clock: "AP", or three bars filled by signal.
     if (apActive()) {
-        oled.setCursor(0, 31);
+        oled.setCursor(0, clockBase);
         oled.print("AP");
     } else {
         int rssi = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : -200;
@@ -574,31 +583,53 @@ void draw() {
         for (int i = 0; i < 3; i++) {
             int h = 2 + 2 * i;
             if (i < bars) {
-                oled.drawBox(i * 3, 32 - h, 2, h);
+                oled.drawBox(i * 3, clockBase - h, 2, h);
             } else {
-                oled.drawPixel(i * 3, 31);
+                oled.drawPixel(i * 3, clockBase - 1);
             }
         }
     }
-
-    if (env.type != Sensor::None && !isnan(env.tempC)) {
-        char t[16];
-        if (isnan(env.humidity)) {
-            snprintf(t, sizeof(t), "%dC", (int)lroundf(env.tempC));
-        } else {
-            snprintf(t, sizeof(t), "%dC %d%%", (int)lroundf(env.tempC), (int)lroundf(env.humidity));
-        }
-        oled.setCursor((64 - oled.getStrWidth(t)) / 2, 31);
-        oled.print(t);
-    }
-
+    // Radio state at the right of the clock.
     int q = queuedCount();
     if (current || q) {
         char t[8];
-        snprintf(t, sizeof(t), current ? "TX" : "Q%d", q);
-        oled.setCursor(64 - oled.getStrWidth(t), 31);
+        // Two characters fit beside the clock: "TX", "Q3", "Q+" for 10 or more.
+        if (current) {
+            snprintf(t, sizeof(t), "TX");
+        } else if (q < 10) {
+            snprintf(t, sizeof(t), "Q%d", q);
+        } else {
+            snprintf(t, sizeof(t), "Q+");
+        }
+        oled.setCursor(64 - oled.getStrWidth(t), clockBase);
         oled.print(t);
     }
+
+    char envText[16] = "";
+    if (env.type != Sensor::None && !isnan(env.tempC)) {
+        if (isnan(env.humidity)) {
+            snprintf(envText, sizeof(envText), "%dC", (int)lroundf(env.tempC));
+        } else {
+            snprintf(envText, sizeof(envText), "%dC %d%%", (int)lroundf(env.tempC), (int)lroundf(env.humidity));
+        }
+    }
+    bool phase = (millis() / 3000) % 2;
+    String row;
+    if ((int32_t)(millis() - statusUntil) < 0) {
+        row = status;
+    } else if (net == Net::ApLinger) {
+        row = WiFi.localIP().toString();
+    } else if (apActive()) {
+        row = phase ? String(apSsid) : WiFi.softAPIP().toString();
+    } else if (envText[0] && phase) {
+        row = envText;
+    } else if (WiFi.status() == WL_CONNECTED) {
+        row = WiFi.localIP().toString();
+    } else {
+        row = "нет сети";
+    }
+    oled.setCursor(max(0, (64 - (int)oled.getUTF8Width(row.c_str())) / 2), textBase);  // long text: cut on the right
+    oled.print(row);
     oled.sendBuffer();
 }
 
@@ -881,6 +912,7 @@ void sendTime() {
     pkt.type = pager::Type::Time;
     pkt.dst = pager::kBroadcast;
     pkt.src = myId;
+    pkt.seq = ++serviceSeq;
     pkt.nonce = esp_random();
     pkt.len = pager::kTimePayloadLen;
     size_t n = pager::kHeaderLen + pkt.len + pager::kMicLen;
@@ -906,6 +938,7 @@ void sendEnv() {
     pkt.type = pager::Type::Env;
     pkt.dst = pager::kBroadcast;
     pkt.src = myId;
+    pkt.seq = ++serviceSeq;
     pkt.nonce = esp_random();
     pkt.len = pager::kEnvPayloadLen;
     pager::put16(pkt.payload, (uint16_t)(int16_t)lroundf(env.tempC * 10));
@@ -935,7 +968,7 @@ void transmit(Outgoing& m) {
     if (m.tries == 1) messageChanged(m);
     // Pagers ACK a broadcast in random slots, so wait for the last slot.
     // Jitter keeps two colliding senders from colliding again on every retry.
-    uint32_t slot = pager::ackSlotMs(radio);
+    uint32_t slot = pager::ackSlotMs(cfg.mode);
     uint32_t wait = slot + kAckMarginMs + esp_random() % 1500;
     if (m.dst == pager::kBroadcast) wait += (pager::kBroadcastAckSlots - 1) * slot;
     m.deadline = millis() + wait;
@@ -1150,17 +1183,25 @@ void handlePacket() {
     if (!cipher.open(buf, n, pkt)) return;
     int16_t rssi = radio.getRSSI();
 
+    uint16_t battery = pkt.len >= pager::kBatteryLen ? pager::get16(pkt.payload) : 0;
     if (pkt.type == pager::Type::TimeReq) {
-        notePager(pkt.src, rssi, (const char*)pkt.payload);
+        const char* name = pkt.len >= pager::kBatteryLen ? (const char*)pkt.payload + pager::kBatteryLen : "";
+        notePager(pkt.src, rssi, name, battery);
         if (timeValid() && !timeReply.pending) {
             timeReply.pending = true;
             timeReply.dst = pkt.src;
-            timeReply.at = millis() + (esp_random() % pager::kBroadcastAckSlots) * pager::ackSlotMs(radio);
+            timeReply.at = millis() + (esp_random() % pager::kBroadcastAckSlots) * pager::ackSlotMs(cfg.mode);
         }
         return;
     }
+    // Another base answered the pending TIMEREQ first; one answer is enough
+    // and a second one would only risk a collision.
+    if (pkt.type == pager::Type::Time && pkt.src != myId) {
+        timeReply.pending = false;
+        return;
+    }
     if (pkt.dst != myId) return;
-    if (pkt.type == pager::Type::Ack || pkt.type == pager::Type::Read) notePager(pkt.src, rssi, nullptr);
+    if (pkt.type == pager::Type::Ack || pkt.type == pager::Type::Read) notePager(pkt.src, rssi, nullptr, battery);
 
     Outgoing* m = findBySeq(pkt.seq);
     if (m && m->dst != pager::kBroadcast && m->dst != pkt.src) m = nullptr;  // not the addressee
@@ -1175,9 +1216,9 @@ void handlePacket() {
             if (m && (m->state == State::Sending || m->state == State::Failed)) {
                 // NOTE: a broadcast stops retrying on the first ACK from any pager
                 m->state = State::Delivered;
-                messageChanged(*m);
                 m->ackFrom = pkt.src;
                 m->rssi = rssi;
+                messageChanged(*m);
                 if (m == current) {
                     if (m->dst == pager::kBroadcast) holdUntil = m->deadline;
                     current = nullptr;
@@ -1186,11 +1227,13 @@ void handlePacket() {
             }
             break;
         case pager::Type::Read:
-            if (m) {
+            // Only for a message that went out: a READ for a still-queued seq
+            // is stale or replayed.
+            if (m && m->state != State::Queued) {
                 m->state = State::Read;
-                messageChanged(*m);
                 m->ackFrom = pkt.src;
                 m->rssi = rssi;
+                messageChanged(*m);
                 if (m == current) current = nullptr;
                 setStatus("%s: прочитано", who);
             }
@@ -1223,15 +1266,25 @@ void checkTimeout() {
 // half a minute but keeps the web server answering.
 void runScan() {
     scanState = ScanState::Running;
-    for (int ch = 0; ch < kScanCount; ch++) {
+    // Channels to scan: the region's plan, or the whole band.
+    const regions::Region* reg = regions::find(cfg.region.c_str());
+    scanCount = 0;
+    if (reg && reg->count) {
+        for (int i = 0; i < reg->count; i++) scanFreqs[scanCount++] = reg->channels[i].khz;
+    } else {
+        for (uint32_t f = kScanStartKHz; f <= pager::kFreqMaxKHz && scanCount < kScanMax; f += kScanStepKHz) {
+            scanFreqs[scanCount++] = f;
+        }
+    }
+    for (int ch = 0; ch < scanCount; ch++) {
         scanChannelNow = ch;
         ScanResult& r = scanResults[ch];
         r = ScanResult{};
-        setStatus("скан %d/%d", ch + 1, kScanCount);
+        setStatus("скан %d/%d", ch + 1, scanCount);
         draw();
 
         radio.standby();
-        radio.setFrequency(pager::freqMHz(scanFreqKHz(ch)));
+        radio.setFrequency(pager::freqMHz(scanFreqs[ch]));
         radio.startReceive();
         double sum = 0;
         int samples = 0;
@@ -1380,6 +1433,7 @@ void pagersJson(JsonArray arr) {
             o["seen_s_ago"] = (millis() - p.lastSeenMs) / 1000;
         }
         if (p.lastSeen) o["last_seen"] = p.lastSeen;
+        if (p.batteryMv) o["battery_mv"] = p.batteryMv;
     }
 }
 
@@ -1523,6 +1577,23 @@ void settingsJson(JsonDocument& doc) {
     char freq[12];
     snprintf(freq, sizeof(freq), "%lu.%03lu", (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000));
     doc["freq"] = freq;  // string, so "869.525" does not come back as 869.5250000001
+    doc["region"] = cfg.region;
+    JsonArray regs = doc["regions"].to<JsonArray>();
+    for (const regions::Region& r : regions::kRegions) {
+        JsonObject o = regs.add<JsonObject>();
+        o["id"] = r.id;
+        o["name"] = r.name;
+        JsonArray chs = o["channels"].to<JsonArray>();
+        for (int i = 0; i < r.count; i++) {
+            JsonObject c = chs.add<JsonObject>();
+            char f[12];
+            snprintf(f, sizeof(f), "%lu.%03lu", (unsigned long)(r.channels[i].khz / 1000),
+                     (unsigned long)(r.channels[i].khz % 1000));
+            c["freq"] = f;
+            c["max_dbm"] = r.channels[i].maxDbm;
+            c["duty_pct"] = r.channels[i].dutyPct10 / 10.0;
+        }
+    }
     doc["freq_min"] = pager::freqMHz(pager::kFreqMinKHz);
     doc["freq_max"] = pager::freqMHz(pager::kFreqMaxKHz);
     doc["power"] = cfg.power;
@@ -1575,6 +1646,12 @@ int applySettings(JsonObjectConst req, const char*& err) {
     if (!pw.isNull() && (!pw.is<int>() || !pager::validPower(pw.as<int>()))) {
         return settingsError(err, 400, "power must be -9..22 dBm");
     }
+    JsonVariantConst rg = req["region"];
+    const regions::Region* region = regions::find(cfg.region.c_str());
+    if (!rg.isNull()) {
+        region = rg.is<const char*>() ? regions::find(rg.as<const char*>()) : nullptr;
+        if (!region) return settingsError(err, 400, "unknown region");
+    }
     uint32_t freqKHz = cfg.freqKHz;
     if (!fq.isNull()) {
         // "869.525" or 869.525
@@ -1589,6 +1666,13 @@ int applySettings(JsonObjectConst req, const char*& err) {
         if (!pager::parseFreqMHz(buf, freqKHz) || !pager::validFreq(freqKHz)) {
             return settingsError(err, 400, "freq must be in MHz within 863.063..869.937");
         }
+    }
+    // The resulting frequency and power must fit the (new) region's plan.
+    int power = pw.isNull() ? cfg.power : pw.as<int>();
+    if (region->count) {
+        const regions::Channel* ch = regions::channel(*region, freqKHz);
+        if (!ch) return settingsError(err, 400, "this frequency is not a channel of the selected region");
+        if (power > ch->maxDbm) return settingsError(err, 400, "power is above the limit of this channel");
     }
     uint8_t key[pager::kKeyLen];
     if (!k.isNull()) {
@@ -1692,6 +1776,10 @@ int applySettings(JsonObjectConst req, const char*& err) {
         prefs.putString("dns", cfg.dns);
         wifiChanged = true;
     }
+    if (!rg.isNull()) {
+        cfg.region = region->id;
+        prefs.putString("region", cfg.region);
+    }
     if (!fq.isNull()) {
         cfg.freqKHz = freqKHz;
         prefs.putUInt("freq_khz", cfg.freqKHz);
@@ -1708,13 +1796,14 @@ int applySettings(JsonObjectConst req, const char*& err) {
         radioChanged = true;
     }
     if (!k.isNull()) {
-        cfg.keySet = *k.as<const char*>() != 0;
-        if (cfg.keySet) {
+        // An empty key means "make a new random one", not the shared default.
+        if (*k.as<const char*>()) {
             memcpy(cfg.key, key, sizeof(key));
-            prefs.putBytes("key", cfg.key, sizeof(cfg.key));
         } else {
-            prefs.remove("key");
+            esp_fill_random(cfg.key, sizeof(cfg.key));
         }
+        cfg.keySet = true;
+        prefs.putBytes("key", cfg.key, sizeof(cfg.key));
         radioChanged = true;
     }
     if (req["wifi_ssid"].is<const char*>()) {
@@ -1829,16 +1918,16 @@ void apiScanGet() {
     JsonDocument doc;
     doc["state"] = names[(int)scanState];
     doc["progress"] = scanChannelNow < 0 ? 0 : scanChannelNow;
-    doc["total"] = kScanCount;
+    doc["total"] = scanCount;
     if (scanState == ScanState::Done || scanState == ScanState::Running) {
         JsonArray arr = doc["results"].to<JsonArray>();
-        int last = scanState == ScanState::Done ? kScanCount : scanChannelNow;
+        int last = scanState == ScanState::Done ? scanCount : scanChannelNow;
         for (int ch = 0; ch < last; ch++) {
             const ScanResult& r = scanResults[ch];
             JsonObject o = arr.add<JsonObject>();
             char freq[12];
-            snprintf(freq, sizeof(freq), "%lu.%03lu", (unsigned long)(scanFreqKHz(ch) / 1000),
-                     (unsigned long)(scanFreqKHz(ch) % 1000));
+            snprintf(freq, sizeof(freq), "%lu.%03lu", (unsigned long)(scanFreqs[ch] / 1000),
+                     (unsigned long)(scanFreqs[ch] % 1000));
             o["freq"] = freq;
             o["rssi_avg"] = round(r.rssiAvg * 10) / 10;
             o["rssi_max"] = round(r.rssiMax * 10) / 10;
@@ -1874,6 +1963,7 @@ void apiExport() {
     st["dns"] = cfg.dns;
     char freq[12];
     snprintf(freq, sizeof(freq), "%lu.%03lu", (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000));
+    st["region"] = cfg.region;
     st["freq"] = freq;
     st["mode"] = cfg.mode;
     st["power"] = cfg.power;
@@ -1918,6 +2008,8 @@ void apiImport() {
             const char* name = o["name"] | "";
             uint16_t id = o["id"] | 0;
             if (!id && !*name) continue;
+            // Names go into baked-in settings text later: same rules as the UI.
+            if (*name && strpbrk(name, "#\r\n")) continue;
             PagerInfo& p = pagers[i++];
             p.used = true;
             p.id = id;
@@ -1947,20 +2039,24 @@ void putLe32(uint8_t* p, uint32_t v) {
     for (int i = 0; i < 4; i++) p[i] = v >> (8 * i);
 }
 
-// Plain firmware, or with ?name= the firmware plus one more flash page that
-// carries the settings (pager_proto.h, kProvisionAddr). Every block's total
-// count is rewritten so the bootloader waits for the extra blocks.
 void servePagerFirmware() {
     size_t len = pagerUf2End - pagerUf2Start;
     if (!len || len % kUf2Block) return sendError(404, "pager firmware was not embedded in this build");
-    String name = server.arg("name");
-    if (name.isEmpty() && !server.hasArg("name")) {
-        server.sendHeader("Content-Disposition", "attachment; filename=\"meshpocket.uf2\"");
-        server.send_P(200, "application/octet-stream", (PGM_P)pagerUf2Start, len);
-        return;
-    }
+    server.sendHeader("Content-Disposition", "attachment; filename=\"meshpocket.uf2\"");
+    server.send_P(200, "application/octet-stream", (PGM_P)pagerUf2Start, len);
+}
 
-    if (!authorized()) return;  // the configured image holds the network key
+// The firmware plus one more flash page that carries the settings
+// (pager_proto.h, kProvisionAddr). Every block's total count is rewritten so
+// the bootloader waits for the extra blocks. POST with a JSON body, so a
+// web page the user happens to open cannot trigger it.
+void apiPagerRelease() {
+    if (!authorized()) return;  // the image holds the network key
+    JsonDocument req;
+    if (!readJsonBody(req)) return;
+    size_t len = pagerUf2End - pagerUf2Start;
+    if (!len || len % kUf2Block) return sendError(404, "pager firmware was not embedded in this build");
+    String name = req["name"] | "";
     name.trim();
     PagerInfo* existing = findPagerByName(name.c_str());
     if (!existing) {
@@ -2036,6 +2132,7 @@ void setupHttp() {
     server.on("/api/export", HTTP_GET, apiExport);
     server.on("/api/import", HTTP_POST, apiImport);
     server.on("/pager.uf2", HTTP_GET, servePagerFirmware);
+    server.on("/api/pager/release", HTTP_POST, apiPagerRelease);
     server.onNotFound([] {
         // Captive portal: phones probe random URLs on the AP; send them to setup.
         if (viaAp() && !server.uri().startsWith("/api/")) {
@@ -2173,8 +2270,9 @@ void loop() {
         bool showing = (int32_t)(millis() - statusUntil) < 0;
         redrawNow |= showing != statusShown || (showing && status[0]);
         statusShown = showing;
+        // The text row alternates every 3 s on the AP and with a sensor.
         static uint32_t apPhase = 0;
-        if (apActive() && millis() / 3000 != apPhase) {
+        if ((apActive() || env.type != Sensor::None) && millis() / 3000 != apPhase) {
             apPhase = millis() / 3000;
             redrawNow = true;
         }

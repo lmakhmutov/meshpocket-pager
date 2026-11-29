@@ -49,9 +49,11 @@ constexpr float kTcxoVoltage = 1.8f;   // both boards power the TCXO from DIO3
 // so the pager always catches it. The preamble is fixed in time per mode; at
 // SF11/12 it is longer so the awake share stays reasonable (8 symbols of
 // 32 ms each would otherwise be a quarter of every second).
-// NOTE: ACKs from the pager also use the long preamble, which keeps one
-// setting for everyone. A short preamble for pager->base would save airtime.
+// Packets to the base (ACK, READ, TIMEREQ) use a short preamble instead: the
+// base listens continuously, and a short preamble cuts the pager's TX time
+// several times over.
 constexpr uint8_t kMinRxSymbols = 8;
+constexpr uint16_t kShortPreambleSymbols = 12;
 inline uint16_t modePreambleSymbols(int mode) {
     static const uint16_t ms[kModeCount] = {1000, 1000, 1500, 2000};
     float symbolMs = (float)(1 << modeSF(mode)) / kBandwidthKHz;
@@ -89,20 +91,21 @@ inline bool parseFreqMHz(const char* s, uint32_t& khz) {
 constexpr uint16_t kBroadcast = 0xFFFF;
 
 // Pagers ACK a broadcast in a random slot so their ACKs do not collide.
-// A slot fits one ACK with the long preamble (see ackSlotMs()).
+// A slot fits one ACK (see ackSlotMs()).
 constexpr uint32_t kBroadcastAckSlots = 4;
 
 enum class Type : uint8_t {
     Msg = 1,      // base -> pager, payload is UTF-8 text
-    Ack = 2,      // pager -> base, "delivered", seq is the acked message
-    Read = 3,     // pager -> base, "read" (button pressed), seq is the message
+    Ack = 2,      // pager -> base, "delivered", seq is the acked message; payload uint16 battery mV
+    Read = 3,     // pager -> base, "read" (button pressed), seq is the message; payload as Ack
     Time = 4,     // base -> pager: uint32 unix UTC, int16 UTC offset (min), uint16 ms
-    TimeReq = 5,  // pager -> broadcast, payload is the pager's name (may be empty)
+    TimeReq = 5,  // pager -> broadcast, payload: uint16 battery mV, then the pager's name
     Env = 6,      // base -> broadcast, not ACKed: int16 temp (0.1 C), uint16 humidity
                   // (0.1 %, kNoHumidity if absent), uint16 pressure (0.1 hPa)
 };
 
 constexpr size_t kTimePayloadLen = 8;
+constexpr size_t kBatteryLen = 2;
 constexpr size_t kEnvPayloadLen = 6;
 constexpr uint16_t kNoHumidity = 0xFFFF;
 constexpr size_t kMaxName = 16;  // bytes of UTF-8
@@ -118,8 +121,24 @@ constexpr size_t kMicLen = 4;
 constexpr size_t kMaxPayload = 200;
 constexpr size_t kMaxPacket = kHeaderLen + kMaxPayload + kMicLen;
 
-// Airtime of an empty packet (ACK, READ) plus a margin, for the current mode.
-inline uint32_t ackSlotMs(SX1262& radio) { return radio.getTimeOnAir(kHeaderLen + kMicLen) / 1000 + 150; }
+// LoRa time on air (Semtech formula: explicit header, CRC on, coding rate
+// 4/7, low data rate optimisation at SF11/12 with BW125) for a packet of
+// len bytes and the given preamble.
+inline uint32_t airtimeMs(int mode, size_t len, uint16_t preambleSymbols) {
+    int sf = modeSF(mode);
+    int de = sf >= 11 ? 1 : 0;
+    float symbolMs = (float)(1 << sf) / kBandwidthKHz;
+    int num = 8 * (int)len - 4 * sf + 28 + 16;
+    int den = 4 * (sf - 2 * de);
+    // (CR + 4) in the formula is the coding-rate denominator, 7 for 4/7.
+    int payloadSymbols = 8 + (num > 0 ? (num + den - 1) / den * kCodingRate : 0);
+    return (uint32_t)((preambleSymbols + 4.25f + payloadSymbols) * symbolMs) + 1;
+}
+
+// Airtime of an ACK (short preamble) plus a margin.
+inline uint32_t ackSlotMs(int mode) {
+    return airtimeMs(mode, kHeaderLen + kBatteryLen + kMicLen, kShortPreambleSymbols) + 150;
+}
 
 constexpr size_t kKeyLen = 16;
 // Used until a key is configured. Anyone with this firmware can read and

@@ -17,7 +17,7 @@
     "table{width:100%;border-collapse:collapse;font-size:.9em}"                                         \
     "td,th{padding:6px 4px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}"            \
     ".queued,.sending{color:#a16207}.delivered{color:#2563eb}.read{color:#15803d}.failed{color:#b91c1c}" \
-    ".err{color:#b91c1c;min-height:1.2em}.ok{color:#15803d}.note{color:#666;font-size:.85em}"           \
+    ".err{color:#b91c1c;min-height:1.2em}#nets button{text-align:left;background:#fff;color:#222;border:1px solid #bbb}.ok{color:#15803d}.note{color:#666;font-size:.85em}"           \
     "#cnt{color:#666;font-size:.85em;text-align:right}#cnt.over{color:#b91c1c}a{color:#2563eb}"         \
     "</style>"
 
@@ -44,7 +44,7 @@ const char kWebPage[] PROGMEM = R"HTML(<!doctype html>
 <table><thead><tr><th>#</th><th>Кому</th><th>Текст</th><th>Статус</th></tr></thead><tbody id="log"></tbody></table>
 
 <h2>Пейджеры</h2>
-<table><thead><tr><th>Имя</th><th>ID</th><th>Сигнал</th><th>Слышали</th><th></th></tr></thead><tbody id="pagers"></tbody></table>
+<table><thead><tr><th>Имя</th><th>ID</th><th>Сигнал</th><th>Батарея</th><th>Слышали</th><th></th></tr></thead><tbody id="pagers"></tbody></table>
 <div id="perr" class="err"></div>
 <div class="note">Новый пейджер добавляется на странице настроек: "Конфиг для пейджера". Имя ждёт, пока пейджер с этим конфигом не выйдет на связь.</div>
 <p><a href="/setup">Настройки базы</a> · <a href="/pager.uf2">Скачать прошивку пейджера</a></p>
@@ -71,7 +71,9 @@ async function refresh(){
     const seen=x.seen_s_ago!=null?Math.round(x.seen_s_ago/60)+" мин назад":x.last_seen?new Date(x.last_seen*1000).toLocaleString():x.id?"давно":"-";
     const ref=esc(x.id||x.name);
     return `<tr><td>${esc(x.name||"-")}${x.reported?`<br><span class="note">на пейджере: ${esc(x.reported)}</span>`:""}</td>`+
-     `<td>${x.id||'<span class="note">ждёт подключения</span>'}</td><td>${x.rssi!=null?x.rssi+" dBm":"-"}</td><td>${seen}</td>`+
+     `<td>${x.id||'<span class="note">ждёт подключения</span>'}</td><td>${x.rssi!=null?x.rssi+" dBm":"-"}</td>`+
+     // Under ~3.5 V a Li-ion cell is nearly empty.
+     `<td${x.battery_mv&&x.battery_mv<3500?' class="failed"':""}>${x.battery_mv?(x.battery_mv/1000).toFixed(2)+" В"+(x.battery_mv<3500?" (разряжен)":""):"-"}</td><td>${seen}</td>`+
      `<td><button class="sec" type="button" onclick="renamePager('${ref}',${!!x.id})">имя</button> `+
      `<button class="sec" type="button" onclick="deletePager('${ref}',${!!x.id},'${esc(x.name||"")}')">удалить</button></td></tr>`}).join("");
    $("pl").innerHTML=p.filter(x=>x.id).map(x=>`<option value="${esc(x.name||x.id)}">`).join("");
@@ -114,8 +116,8 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 
 <h2>Wi-Fi</h2>
 <div class="box">
-<div class="row"><input id="ssid" list="nets" placeholder="Сеть (SSID)"><button class="sec" id="wscan" type="button">Найти сети</button></div>
-<datalist id="nets"></datalist>
+<div class="row"><input id="ssid" placeholder="Сеть (SSID)"><button class="sec" id="wscan" type="button">Найти сети</button></div>
+<div id="nets" class="box"></div>
 <input id="wpass" type="password" placeholder="Пароль Wi-Fi (пусто: оставить сохранённый)">
 <label class="note"><input id="wopen" type="checkbox"> открытая сеть без пароля</label>
 <select id="ipmode"><option value="dhcp">IP-адрес автоматически (DHCP)</option><option value="static">Статический IP</option></select>
@@ -130,35 +132,25 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 
 <h2>Радио</h2>
 <div class="box">
-<div class="row"><input id="freq" list="freqs" placeholder="Частота, МГц (869.525)" inputmode="decimal">
+<select id="region"></select>
+<div class="row"><select id="chan"></select><input id="freq" placeholder="Частота, МГц (869.525)" inputmode="decimal" hidden>
 <button class="sec" id="scan" type="button">Сканировать эфир</button></div>
-<datalist id="freqs">
-<option value="869.525">EU868 869.4-869.65: 10% эфира, до 27 дБм</option>
-<option value="868.100">EU868 868.0-868.6: 1% эфира, до 14 дБм</option>
-<option value="868.300">EU868 868.0-868.6: 1% эфира, до 14 дБм</option>
-<option value="868.500">EU868 868.0-868.6: 1% эфира, до 14 дБм</option>
-<option value="867.100">EU868 865-868: 1% эфира, до 14 дБм</option>
-<option value="867.500">EU868 865-868: 1% эфира, до 14 дБм</option>
-<option value="867.900">EU868 865-868: 1% эфира, до 14 дБм</option>
-<option value="864.500">RU 864-865: до 14 дБм</option>
-<option value="868.900">RU 868.7-869.2: до 14 дБм</option>
-<option value="869.100">RU 868.7-869.2: до 14 дБм</option>
-</datalist>
 <select id="mode"></select>
-<input id="power" type="number" step="1" placeholder="Мощность, дБм (-9..22)">
-<div class="note">Мощность у каждого устройства своя. Что разрешено, зависит от страны и частоты: в EU868 почти везде
-14 дБм (25 мВт), в подполосе 869.4-869.65 МГц до 27 дБм; железо даёт не больше 22 дБм. Частота и режим должны
-совпадать на всех базах и пейджерах.</div>
+<input id="power" type="number" step="1" placeholder="Мощность, дБм">
+<div id="chinfo" class="note"></div>
+<div class="note">Регион задаёт список каналов и потолок мощности на каждом; скан идёт по каналам региона.
+"Без ограничений": любая частота 863-870 МГц и до 22 дБм, за законность отвечаешь сам. Частота и режим должны
+совпадать на всех базах и пейджерах, мощность у каждого устройства своя.</div>
 <div class="note">Режим: чем выше SF, тем дальше связь, но пакет дольше в эфире (на максимальном до 5-9 с на длинное
 сообщение) и приём на пейджере тратит больше батареи (на максимальном примерно в 4 раза). Каждая ступень даёт около
 +2.5 дБ, максимальный против среднего примерно вдвое дальше на открытой местности.</div>
 <div id="scanst" class="note"></div>
 <table id="scant" hidden><thead><tr><th>МГц</th><th>Шум ср.</th><th>Пик</th><th>LoRa</th><th></th></tr></thead><tbody id="scanr"></tbody></table>
-<div class="row"><input id="key" placeholder="Ключ: 32 hex (пусто: общий ключ)" maxlength="32"><button class="sec" id="gen" type="button">Сгенерировать</button></div>
+<div class="row"><input id="key" placeholder="Ключ: 32 hex (пусто: сгенерировать новый)" maxlength="32"><button class="sec" id="gen" type="button">Сгенерировать</button></div>
 <button id="rsave" type="button">Сохранить радио</button>
 <div id="rmsg" class="err"></div>
 <div class="note">Частота, режим и ключ должны совпадать на всех базах и пейджерах. Пейджер получает их с прошивкой, выпущенной базой (раздел ниже).
-Скан проходит всю полосу 863-870 МГц шагом 125 кГц (около 35 с); вверху самые тихие частоты.</div>
+Скан проходит каналы выбранного региона (без ограничений: всю полосу шагом 125 кГц); вверху самые тихие.</div>
 </div>
 
 <h2>Выпуск пейджера</h2>
@@ -231,7 +223,11 @@ async function load(){
   $("ipbox").hidden=s.ip_mode!=="static";
   $("bname").value=s.base_name;
   $("mhost").value=s.mqtt_host;$("mport").value=s.mqtt_port;$("muser").value=s.mqtt_user;$("mtopic").value=s.mqtt_topic;
-  $("freq").value=s.freq;$("power").value=s.power;$("key").value=s.key;$("host").value=s.hostname;
+  regionsData=s.regions;
+  $("region").innerHTML=s.regions.map(r=>`<option value="${r.id}">${esc(r.name)}</option>`).join("");
+  $("region").value=s.region;fillChannels(s.freq);
+  $("power").value=s.power;powerInfo();
+  $("key").value=s.key;$("host").value=s.hostname;
   $("mode").innerHTML=s.modes.map((m,i)=>`<option value="${i}">Режим ${i}: ${m.name} (SF${m.sf})</option>`).join("");
   $("mode").value=s.mode;
   if(![...$("tz").options].some(o=>o.value==s.timezone))$("tz").add(new Option(s.timezone,s.timezone));
@@ -242,19 +238,31 @@ $("wscan").onclick=async()=>{
  $("wmsg").className="note";$("wmsg").textContent="Ищу сети...";
  const n=await get("/api/wifi/scan");
  if(!Array.isArray(n)){$("wmsg").className="err";$("wmsg").textContent=n.error;return}
- $("nets").innerHTML=n.map(x=>`<option value="${esc(x.ssid)}">${x.rssi} dBm${x.open?", открытая":""}</option>`).join("");
- $("wmsg").textContent=`Найдено сетей: ${n.length}. Выбери в поле "Сеть".`;
+ // A visible list: <datalist> suggestions do not show in captive-portal
+ // windows and many mobile browsers.
+ n.sort((a,b)=>b.rssi-a.rssi);
+ $("nets").innerHTML=n.map(x=>{const bars=x.rssi>-60?"▂▄▆":x.rssi>-72?"▂▄":"▂";
+  return `<button type="button" data-ssid="${esc(x.ssid)}" data-open="${x.open?1:0}">${bars} ${esc(x.ssid)} <span class="note">${x.rssi} dBm${x.open?", открытая":""}</span></button>`}).join("");
+ $("wmsg").textContent=n.length?`Найдено сетей: ${n.length}. Нажми на свою.`:"Сетей не найдено, попробуй ещё раз.";
+};
+$("nets").onclick=e=>{
+ const b=e.target.closest("button");if(!b)return;
+ $("ssid").value=b.dataset.ssid;$("wopen").checked=b.dataset.open==="1";
+ $("nets").innerHTML="";$("wmsg").className="note";$("wmsg").textContent=`Выбрана сеть ${b.dataset.ssid}. Введи пароль и нажми "Сохранить и подключиться".`;
+ $("wpass").focus();
 };
 $("ipmode").onchange=()=>{$("ipbox").hidden=$("ipmode").value!=="static"};
 $("wsave").onclick=async()=>{
- const b={wifi_ssid:$("ssid").value.trim(),ip_mode:$("ipmode").value,ip:$("sip").value.trim(),gateway:$("sgw").value.trim(),netmask:$("smask").value.trim(),dns:$("sdns").value.trim()};
+ const b={wifi_ssid:$("ssid").value,ip_mode:$("ipmode").value,ip:$("sip").value.trim(),gateway:$("sgw").value.trim(),netmask:$("smask").value.trim(),dns:$("sdns").value.trim()};
  if($("wopen").checked)b.wifi_pass="";else if($("wpass").value)b.wifi_pass=$("wpass").value;
  const [r,j]=await post("/api/settings",b);
  msg("wmsg",r,j,"Сохранено. База подключается; новый IP будет на её экране. Точка доступа выключится через минуту после подключения.");
 };
 $("gen").onclick=()=>{const a=new Uint8Array(16);crypto.getRandomValues(a);$("key").value=[...a].map(b=>b.toString(16).padStart(2,"0")).join("")};
 $("rsave").onclick=async()=>{
- const [r,j]=await post("/api/settings",{freq:$("freq").value.trim(),mode:+$("mode").value,power:+$("power").value,key:$("key").value.trim()});
+ const custom=!curRegion().channels.length;
+ const [r,j]=await post("/api/settings",{region:$("region").value,freq:custom?$("freq").value.trim():$("chan").value,
+  mode:+$("mode").value,power:+$("power").value,key:$("key").value.trim()});
  msg("rmsg",r,j,"Сохранено. Перевыпусти прошивку пейджеров (раздел \"Выпуск пейджера\").");
 };
 $("bsave").onclick=async()=>{
@@ -304,25 +312,51 @@ $("pfw").onclick=async()=>{
  if(!name){$("pmsg").textContent="Введи имя пейджера";return}
  if(new TextEncoder().encode(name).length>16){$("pmsg").textContent="Имя длиннее 16 байт";return}
  $("pmsg").className="note";$("pmsg").textContent="Готовлю прошивку...";
- const r=await fetch("/pager.uf2?name="+encodeURIComponent(name),{headers:hdr()});
+ const r=await fetch("/api/pager/release",{method:"POST",headers:hdr(true),body:JSON.stringify({name})});
  if(!r.ok){$("pmsg").className="err";$("pmsg").textContent=(await r.json()).error||r.status;return}
  const a=document.createElement("a");a.href=URL.createObjectURL(await r.blob());a.download="meshpocket-configured.uf2";a.click();
  $("pmsg").className="ok";$("pmsg").textContent="Скачано. Дважды нажми reset на пейджере и скопируй файл на появившийся диск.";
 };
+// Region and channel pickers. A region with channels shows a list; the
+// custom region shows a free frequency field.
+let regionsData=[];
+function curRegion(){return regionsData.find(r=>r.id===$("region").value)||{channels:[]}}
+function fillChannels(freq){
+ const r=curRegion(),custom=!r.channels.length;
+ $("chan").hidden=custom;$("freq").hidden=!custom;
+ if(custom){$("freq").value=freq||$("freq").value;}
+ else{
+  $("chan").innerHTML=r.channels.map(c=>`<option value="${c.freq}">${c.freq} МГц · до ${c.max_dbm} дБм${c.duty_pct?` · ${c.duty_pct}% эфира`:""}</option>`).join("");
+  if(freq&&r.channels.some(c=>c.freq===freq))$("chan").value=freq;
+ }
+ powerInfo();
+}
+function powerInfo(){
+ const r=curRegion();
+ const c=r.channels.find(c=>c.freq===$("chan").value);
+ const max=c?c.max_dbm:22;
+ $("power").min=-9;$("power").max=max;
+ if(+$("power").value>max)$("power").value=max;
+ $("chinfo").textContent=c?`Канал ${c.freq} МГц: мощность до ${c.max_dbm} дБм`+(c.duty_pct?`, не больше ${c.duty_pct}% времени в эфире`:"")+".":"Мощность от -9 до 22 дБм.";
+}
+$("region").onchange=()=>fillChannels("");
+$("chan").onchange=powerInfo;
+
 let scanTimer=null;
 async function pollScan(){
  const s=await get("/api/scan");if(s.error)return;
- $("scanst").textContent={idle:"",queued:"Ждём, пока база освободится...",running:`Сканирую ${s.progress+1} из ${s.total}...`,done:"Готово. Показаны 12 самых тихих частот."}[s.state]||"";
+ $("scanst").textContent={idle:"",queued:"Ждём, пока база освободится...",running:`Сканирую ${s.progress+1} из ${s.total}...`,done:"Готово. Вверху самые тихие частоты (до 12)."}[s.state]||"";
  if(s.results&&s.results.length){
   $("scant").hidden=false;
   // Quietest first: least LoRa activity, then lowest average noise.
   const top=[...s.results].sort((a,b)=>a.lora_pct-b.lora_pct||a.rssi_avg-b.rssi_avg).slice(0,12);
   $("scanr").innerHTML=top.map(x=>`<tr><td>${x.freq}</td>`+
    `<td>${x.rssi_avg} dBm</td><td>${x.rssi_max} dBm</td><td>${x.lora_pct}%</td>`+
-   `<td><button class="sec" type="button" onclick="$('freq').value='${x.freq}'">выбрать</button></td></tr>`).join("");
+   `<td><button class="sec" type="button" onclick="pickFreq('${x.freq}')">выбрать</button></td></tr>`).join("");
  }
  if(s.state=="queued"||s.state=="running")scanTimer=setTimeout(pollScan,1000);
 }
+function pickFreq(f){if(curRegion().channels.length){$("chan").value=f;powerInfo()}else $("freq").value=f}
 $("scan").onclick=async()=>{const [r,j]=await post("/api/scan",{});if(!r.ok){$("scanst").textContent=j.error;return}clearTimeout(scanTimer);pollScan()};
 load();loadTime();loadFw();pollScan();setInterval(load,5000);setInterval(loadTime,5000);
 </script></body></html>)HTML";

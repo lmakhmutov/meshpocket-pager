@@ -37,6 +37,7 @@ constexpr int kHistorySize = 8;
 constexpr int kBodyLines = 4;
 constexpr int kLineHeight = 20;
 constexpr int kHeaderHeight = 16;
+constexpr uint32_t kSplashMs = 2000;  // boot screen time after its refresh ends
 
 constexpr uint32_t kDebounceMs = 30;
 constexpr uint32_t kHoldMs = 800;
@@ -160,7 +161,9 @@ int32_t tickOf(int32_t minute) { return minute < 0 ? -1 : minute / kClockTickMin
 
 bool envFresh() {
     uint32_t ageMs = (uint64_t)(xTaskGetTickCount() - envData.tick) * 1000 / configTICK_RATE_HZ;
-    return envData.valid && ageMs < kEnvStaleMs;
+    // Cleared once stale, so a tick wrap (~48 days) cannot make it fresh again.
+    if (envData.valid && ageMs >= kEnvStaleMs) envData.valid = false;
+    return envData.valid;
 }
 
 uint32_t localNow() { return clk.unixAtSync + msSinceSync() / 1000 + clk.offsetMin * 60; }
@@ -192,7 +195,10 @@ void wake() {
     portYIELD_FROM_ISR(woken);
 }
 
+volatile uint32_t radioIrqTick = 0;  // when the last packet ended, for clock sync
+
 void onRadioIrq() {
+    radioIrqTick = xTaskGetTickCountFromISR();
     radioIrq = true;
     wake();
 }
@@ -253,23 +259,36 @@ uint32_t batteryMillivolts() {
 void listen() {
     lastListen = millis();
     int16_t st = radio.startReceiveDutyCycleAuto(pager::modePreambleSymbols(cfg.mode), pager::kMinRxSymbols);
-    if (st != RADIOLIB_ERR_NONE) Serial.printf("rx duty cycle failed: %d\n", st);
+    if (st != RADIOLIB_ERR_NONE) {
+        radio.standby();  // one retry from a known state
+        st = radio.startReceiveDutyCycleAuto(pager::modePreambleSymbols(cfg.mode), pager::kMinRxSymbols);
+    }
+    if (st != RADIOLIB_ERR_NONE) {
+        Serial.printf("rx duty cycle failed: %d\n", st);
+        lastListen = millis() - kRxWatchdogMs;  // retry at the next wake, not in 5 min
+    }
 }
 
+// Every pager packet goes to a base, which listens continuously, so it uses
+// the short preamble, and starts with our battery voltage. extra follows it.
 // Leaves the radio in standby; the caller re-arms RX with listen().
-void send(pager::Type type, uint16_t dst, uint16_t seq, const char* payload = "") {
+void send(pager::Type type, uint16_t dst, uint16_t seq, const char* extra = "") {
     pager::Packet pkt{};
     pkt.type = type;
     pkt.dst = dst;
     pkt.src = myId;
     pkt.seq = seq;
     pkt.nonce = hwRandom();
-    pkt.len = strlen(payload);
-    memcpy(pkt.payload, payload, pkt.len);
+    pager::put16(pkt.payload, (uint16_t)batteryMillivolts());
+    size_t extraLen = min(strlen(extra), pager::kMaxPayload - pager::kBatteryLen);
+    memcpy(pkt.payload + pager::kBatteryLen, extra, extraLen);
+    pkt.len = pager::kBatteryLen + extraLen;
     uint8_t buf[pager::kMaxPacket];
     size_t n = cipher.seal(pkt, buf, sizeof(buf));
     radio.clearDio1Action();
+    radio.setPreambleLength(pager::kShortPreambleSymbols);
     int16_t st = radio.transmit(buf, n);
+    radio.setPreambleLength(pager::modePreambleSymbols(cfg.mode));
     radio.setDio1Action(onRadioIrq);
     if (st != RADIOLIB_ERR_NONE) Serial.printf("tx failed: %d\n", st);
 }
@@ -279,8 +298,10 @@ void send(pager::Type type, uint16_t dst, uint16_t seq, const char* payload = ""
 // With draw = false it only counts.
 // NOTE: a single word wider than the screen is clipped, not split.
 int drawWrapped(const char* s, int x, int y, int width, int firstLine, int maxLines, bool draw) {
-    char line[pager::kMaxPayload + 1] = "";
-    char cand[pager::kMaxPayload + 1];
+    // static: keeps ~400 bytes off the small loop-task stack.
+    static char line[pager::kMaxPayload + 1];
+    static char cand[pager::kMaxPayload + 1];
+    line[0] = 0;
     int lines = 0;
 
     auto flush = [&]() {
@@ -439,6 +460,50 @@ void redraw(Refresh mode = Refresh::Auto) {
     display.hibernate();  // panel draws ~0 between updates
 }
 
+// Boot screen: a pager with radio waves on the left, the name and the
+// author on the right. Shown once per power-on.
+void drawSplash() {
+    const uint16_t ink = GxEPD_BLACK, paper = GxEPD_WHITE;
+    display.setFullWindow();
+    display.firstPage();
+    do {
+        display.fillScreen(paper);
+        display.drawRoundRect(2, 2, display.width() - 4, display.height() - 4, 8, ink);
+
+        // Pager body, screen with text lines, button.
+        display.fillRoundRect(18, 40, 54, 62, 8, ink);
+        display.fillRoundRect(24, 46, 42, 26, 3, paper);
+        display.drawFastHLine(28, 52, 32, ink);
+        display.drawFastHLine(28, 58, 24, ink);
+        display.drawFastHLine(28, 64, 28, ink);
+        display.fillCircle(45, 86, 6, paper);
+        display.fillCircle(45, 86, 3, ink);
+
+        // Antenna and waves (top half arcs, two pixels thick).
+        display.fillRect(61, 22, 4, 18, ink);
+        display.fillCircle(63, 22, 3, ink);
+        for (int r = 8; r <= 24; r += 8) {
+            display.drawCircleHelper(63, 22, r, 0x1 | 0x2, ink);
+            display.drawCircleHelper(63, 22, r + 1, 0x1 | 0x2, ink);
+        }
+
+        text.setForegroundColor(ink);
+        text.setBackgroundColor(paper);
+        text.setFont(u8g2_font_helvB24_tr);
+        text.setCursor(98, 52);
+        text.print("LoRa");
+        text.setFont(u8g2_font_10x20_t_cyrillic);
+        text.setCursor(100, 74);
+        text.print("пейджер");
+        display.drawFastHLine(98, 82, 140, ink);
+        text.setFont(u8g2_font_6x13_t_cyrillic);
+        text.setCursor(98, 98);
+        text.print("разработчик: Lmakhmutov");
+        text.setCursor(98, 113);
+        text.print("сборка " __DATE__);
+    } while (display.nextPage());
+}
+
 bool inHistory(uint16_t from, uint16_t seq) {
     for (int i = 0; i < historyCount; i++) {
         Message* m = msgAt(i);
@@ -447,18 +512,20 @@ bool inHistory(uint16_t from, uint16_t seq) {
     return false;
 }
 
-void handlePacket() {
+// Returns true if it already re-armed RX.
+bool handlePacket() {
     uint8_t buf[256];  // a foreign LoRa packet can be up to 255 bytes
     size_t n = radio.getPacketLength();
     if (n > sizeof(buf)) n = sizeof(buf);
     int16_t st = radio.readData(buf, n);
     if (st != RADIOLIB_ERR_NONE) {
         Serial.printf("rx error: %d\n", st);
-        return;
+        return false;
     }
 
     pager::Packet pkt;
-    if (!cipher.open(buf, n, pkt) || !pager::isForMe(pkt, myId)) return;
+    if (!cipher.open(buf, n, pkt) || !pager::isForMe(pkt, myId)) return false;
+    bool armed = false;
 
     switch (pkt.type) {
         case pager::Type::Msg: {
@@ -469,9 +536,13 @@ void handlePacket() {
             int16_t rssi = radio.getRSSI();
             if (pkt.dst == pager::kBroadcast) {
                 // Every pager ACKs a broadcast; random slots keep the ACKs apart.
-                delay(random(pager::kBroadcastAckSlots) * pager::ackSlotMs(radio));
+                delay(random(pager::kBroadcastAckSlots) * pager::ackSlotMs(cfg.mode));
             }
             send(pager::Type::Ack, pkt.src, pkt.seq);
+            // Listen through the e-ink refresh (2-3 s) instead of being deaf.
+            // A packet that lands meanwhile waits in the FIFO (see loop()).
+            listen();
+            armed = true;
             if (!duplicate) {
                 historyHead = (historyHead + 1) % kHistorySize;
                 if (historyCount < kHistorySize) historyCount++;
@@ -506,7 +577,7 @@ void handlePacket() {
             uint16_t ms = pager::get16(pkt.payload + 6);
             clk.unixAtSync = pager::get32(pkt.payload);
             clk.offsetMin = (int16_t)pager::get16(pkt.payload + 4);
-            clk.tickAtSync = xTaskGetTickCount() - (uint32_t)ms * configTICK_RATE_HZ / 1000;
+            clk.tickAtSync = radioIrqTick - (uint32_t)ms * configTICK_RATE_HZ / 1000;
             clk.valid = true;
             nextTimeRequest = millis() + kTimeResyncMs;
             timeRetryMs = kTimeRetryMinMs;
@@ -515,6 +586,7 @@ void handlePacket() {
         default:
             break;
     }
+    return armed;
 }
 
 // Shows a notice from the pager itself (settings applied, config errors).
@@ -607,6 +679,18 @@ uint32_t sleepMs() {
 
 }  // namespace
 
+// Hardware watchdog: resets the pager if the loop stops (a hang, or the
+// radio failing to start). Runs during sleep; costs about 1 uA.
+// NOTE: a pin reset (double-tap into the UF2 bootloader) stops it; a soft
+// reset into the bootloader would not, so do not add 1200-baud touch.
+void startWatchdog() {
+    constexpr uint32_t kWatchdogS = 180;
+    NRF_WDT->CONFIG = (WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos) | (WDT_CONFIG_HALT_Pause << WDT_CONFIG_HALT_Pos);
+    NRF_WDT->CRV = kWatchdogS * 32768;
+    NRF_WDT->RREN = WDT_RREN_RR0_Msk;
+    NRF_WDT->TASKS_START = 1;
+}
+
 void setup() {
     Serial.begin(115200);
     myId = NRF_FICR->DEVICEID[0] & 0xFFFF;
@@ -614,6 +698,7 @@ void setup() {
     randomSeed(hwRandom());
 
     wakeSem = xSemaphoreCreateBinary();
+    startWatchdog();
 
     bool fsOk = loadConfig(cfg);
     bool provisioned = fsOk && applyProvisioning(cfg);
@@ -630,6 +715,8 @@ void setup() {
     display.init(0, true, 10, false);
     display.setRotation(kRotation);
     text.begin(display);
+    drawSplash();
+    uint32_t splashShown = millis();
 
     SPI.begin();
     int16_t st = radio.begin(pager::freqMHz(cfg.freqKHz), pager::kBandwidthKHz,
@@ -642,9 +729,9 @@ void setup() {
         historyHead = 0;
         historyCount = 1;
         history[0].read = true;
-        snprintf(history[0].text, sizeof(history[0].text), "Ошибка радио: %d", st);
+        snprintf(history[0].text, sizeof(history[0].text), "Ошибка радио: %d, перезапуск через 3 минуты", st);
         redraw(Refresh::Full);
-        while (true) delay(1000);
+        while (true) delay(1000);  // the watchdog resets us and the radio gets another try
     }
     radio.setDio1Action(onRadioIrq);
 
@@ -656,6 +743,8 @@ void setup() {
                  (unsigned long)(cfg.freqKHz % 1000), pager::modeName(cfg.mode), cfg.power);
         addLocalMessage(msg);
     }
+    // Keep the boot screen up for a moment before the first real screen.
+    while (millis() - splashShown < kSplashMs) delay(50);
     redraw(Refresh::Full);
     requestTime();
     listen();
@@ -665,6 +754,7 @@ void loop() {
     // Sleep until the radio, the button or a timer. FreeRTOS tickless idle
     // puts the nRF52 into System ON sleep while we wait here.
     xSemaphoreTake(wakeSem, pdMS_TO_TICKS(sleepMs()));
+    NRF_WDT->RR[0] = WDT_RR_RR_Reload;  // the loop runs at least once a minute
     bool rearm = millis() - lastListen >= kRxWatchdogMs;
     bool drawn = false;
 
@@ -672,11 +762,9 @@ void loop() {
     uint8_t shorts, holds;
     if (radioIrq) {
         radioIrq = false;
-        handlePacket();
-        rearm = true;
-        // Presses latched while a new message was drawn would mark it read
-        // before the user saw it.
-        takeButtonEvents(shorts, holds);
+        rearm = !handlePacket();
+        // Presses that began while a new message was drawn are dropped in the
+        // ISR (ignorePressesBefore); others, e.g. during a sensor packet, count.
     }
     takeButtonEvents(shorts, holds);
     if (shorts || holds) {
