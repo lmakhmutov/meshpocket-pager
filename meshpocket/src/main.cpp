@@ -144,7 +144,7 @@ uint32_t lastTimeRequestMs = 0;
 // message is in flight, which at SF12 with retries can take about a minute.
 constexpr uint32_t kTimeAnswerWindowMs = 180000;
 // Sensor readings older than this are no longer shown.
-constexpr uint32_t kEnvStaleMs = 30 * 60000;
+constexpr uint32_t kEnvStaleMs = 75 * 60000UL;  // 2.5 beacon intervals, like kNoLinkMs
 
 // Nonces of recent packets. A Msg whose nonce is here is a replay of a
 // recorded packet (base retries carry fresh nonces).

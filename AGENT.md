@@ -13,8 +13,10 @@ Rules for anyone (person or agent) changing the code here.
 
 - There is no compatibility between firmware versions while the project is in active development. Protocol and config formats change freely; after such a change all bases and pagers are reflashed together.
 - `pager_proto.h` is shared. A change there affects both firmwares: build both.
-- The pager runs on a battery. Any feature that wakes the CPU, the radio or the e-ink costs power; say how much when proposing it.
-- Frequency and TX power are user settings. The firmware enforces only hardware limits (863-870 MHz, -9..22 dBm); legality depends on the country.
+- The pager runs on a battery. Any feature that wakes the CPU, the radio or the e-ink costs power; say how much when proposing it. Delivery reliability wins over small savings: do not shorten the RX window or the preamble margin for a few percent of battery.
+- Pagers are configured only by the base, through the settings page baked into the released UF2. There is no config drive or other settings path on the pager.
+- Deleting a pager on the base needs the typed name or ID; keep that confirmation for any new destructive action.
+- Frequency and TX power are user settings. The pager enforces only hardware limits (863-870 MHz, -9..22 dBm). The base checks them against the selected region in `regions.h` and keeps its own transmissions within the channel's hourly duty limit. EU868 is the default region.
 
 ## Tests
 
