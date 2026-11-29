@@ -194,6 +194,8 @@ meshpocket-configured.uf2. Пейджер прошьётся, покажет "Н
 <a href="/pager.uf2">Скачать прошивку пейджера без настроек (meshpocket.uf2)</a>
 <div class="row"><button class="sec" id="exp" type="button">Экспорт конфигурации</button>
 <label class="sec" style="padding:8px;border-radius:6px;background:#e5e7eb;text-align:center;cursor:pointer">Импорт конфигурации<input id="imp" type="file" accept=".json,application/json" hidden></label></div>
+<label class="note"><input id="keepid" type="checkbox" checked> При импорте сохранить имя, адрес и префикс MQTT этой базы (для размножения баз).
+Сними, только если восстанавливаешь эту же базу: со снятой галочкой она возьмёт имя и статический IP из файла, и две базы с одним адресом сломают сеть.</label>
 <div id="xmsg" class="err"></div>
 <div class="note">Прошивка пейджера собрана вместе с прошивкой этой базы: шей их вместе. Экспорт содержит пароль Wi-Fi,
 ключ сети, токен API и пароль MQTT, храни файл бережно. После импорта база перезагрузится.</div>
@@ -327,6 +329,7 @@ $("imp").onchange=async()=>{
  const f=$("imp").files[0];if(!f)return;
  if(!confirm("Заменить настройки и список пейджеров из файла "+f.name+"? База перезагрузится."))return;
  let body;try{body=JSON.parse(await f.text())}catch(e){$("xmsg").className="err";$("xmsg").textContent="Файл не JSON";return}
+ body.keep_identity=$("keepid").checked;
  const [r,j]=await post("/api/import",body);msg("xmsg",r,j,"Импортировано, база перезагружается.");
 };
 async function loadFw(){

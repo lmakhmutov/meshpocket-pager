@@ -34,12 +34,19 @@
 //   <prefix>/status        out, retained: "online" / "offline" (last will)
 //   <prefix>/info          out, retained: base name, ID, IP, radio settings
 //   <prefix>/env           out, retained: sensor reading
-//   <prefix>/pagers        out, retained: pager registry
+//   <prefix>/pagers        out, retained: pager registry (also when battery or
+//                          signal change, at most once a minute)
+//   <prefix>/pager/<ID>    out, retained: one pager; emptied when it is deleted
+//   <prefix>/get           in: "pagers", "messages", "status" or "info", or
+//                          {"cmd": "messages", "count": 20}
+//   <prefix>/get/result    out: {"cmd", "data"}
 //   GET  /api/wifi/scan  nearby WiFi networks
 //   POST /api/scan       start a scan of 863-870 MHz; GET /api/scan for results
 //   POST /api/time       {"unix_ms": ...}: set the clock from the browser (no internet)
 //   GET  /api/export     all settings and the pager registry as a JSON file
-//   POST /api/import     the same JSON; applied, then the base reboots
+//   POST /api/import     the same JSON; applied, then the base reboots. With
+//                        "keep_identity": true the base keeps its own name,
+//                        hostname, IP settings and MQTT topic (cloning a base)
 //   GET  /pager.uf2      pager firmware built together with this base firmware
 //   POST /api/pager/release {"name"}: the same firmware with this base's radio
 //                        settings and that name baked in; registers the name
@@ -373,6 +380,10 @@ bool readJsonFile(const char* path, JsonDocument& doc) {
 }
 
 void mqttPublishPagers();
+void mqttClearPager(uint16_t id);
+// Battery, signal or last-seen changed: worth a (rate-limited) MQTT update,
+// not a flash write.
+bool pagersLiveDirty = false;
 
 void savePagers() {
     JsonDocument doc;
@@ -423,7 +434,7 @@ PagerInfo* allocPager() {
             if (!best || p.lastSeen < best->lastSeen) best = &p;
         }
     }
-    *best = PagerInfo{};
+    mqttClearPager(best->id);  // its retained topic would linger otherwise
     return best;
 }
 
@@ -459,6 +470,7 @@ void notePager(uint16_t id, int16_t rssi, const char* name, uint16_t batteryMv) 
     p->rssi = rssi;
     if (batteryMv) p->batteryMv = batteryMv;
     p->lastSeenMs = millis();
+    pagersLiveDirty = true;
     p->seen = true;
     if (uint32_t t = nowUnix()) p->lastSeen = t;
 }
@@ -1141,12 +1153,84 @@ void mqttPublishEnv() {
 }
 
 void pagersJson(JsonArray arr);  // shared with /api/pagers
+void pagerJson(JsonObject o, const PagerInfo& p);
+void statusJson(JsonDocument& doc);
+void messageJson(JsonObject o, const Outgoing& m);
+uint32_t lastPagersPublish = 0;
 
+String pagerTopic(uint16_t id) {
+    char sub[16];
+    snprintf(sub, sizeof(sub), "pager/%04X", id);
+    return sub;
+}
+
+// The whole list plus one retained topic per pager, keyed by ID so renames
+// keep the same topic (one Home Assistant sensor per pager).
 void mqttPublishPagers() {
+    pagersLiveDirty = false;
+    lastPagersPublish = millis();
     if (!mqtt.connected()) return;
     JsonDocument doc;
     pagersJson(doc.to<JsonArray>());
     mqttPublishJson("pagers", doc, true);
+    for (auto& p : pagers) {
+        if (!p.used || !p.id) continue;
+        JsonDocument one;
+        pagerJson(one.to<JsonObject>(), p);
+        mqttPublishJson(pagerTopic(p.id).c_str(), one, true);
+    }
+}
+
+void mqttClearPager(uint16_t id) {
+    if (mqtt.connected() && id) mqtt.publish(mqttTopic(pagerTopic(id).c_str()).c_str(), "", true);
+}
+
+// Empties everything retained under the current prefix.
+void mqttClearRetained() {
+    if (!mqtt.connected()) return;
+    for (const char* sub : {"status", "info", "env", "pagers"}) mqtt.publish(mqttTopic(sub).c_str(), "", true);
+    for (auto& p : pagers) {
+        if (p.used) mqttClearPager(p.id);
+    }
+}
+
+// <prefix>/get: a snapshot on request.
+void mqttAnswerGet(const String& raw) {
+    JsonDocument req, res;
+    String cmd = raw;
+    int count = 10;
+    if (!deserializeJson(req, raw) && req.is<JsonObject>()) {
+        cmd = req["cmd"] | "";
+        count = req["count"] | 10;
+    }
+    cmd.trim();
+    count = constrain(count, 1, 20);  // a full 64-entry log would not fit one MQTT packet
+    res["cmd"] = cmd;
+    if (cmd == "pagers") {
+        pagersJson(res["data"].to<JsonArray>());
+    } else if (cmd == "messages") {
+        // Stop before the reply outgrows one MQTT packet; long Russian texts
+        // are ~550 bytes of JSON each.
+        const size_t limit = mqtt.getBufferSize() - mqttTopic("get/result").length() - 64;
+        JsonArray arr = res["data"].to<JsonArray>();
+        for (int i = 0; i < kLogSize && (int)arr.size() < count; i++) {
+            Outgoing* m = findBySeq(txSeq - i);
+            if (!m) continue;
+            messageJson(arr.add<JsonObject>(), *m);
+            if (measureJson(res) > limit) {
+                arr.remove(arr.size() - 1);
+                res["truncated"] = true;
+                break;
+            }
+        }
+    } else if (cmd == "status" || cmd == "info") {
+        JsonDocument st;
+        statusJson(st);
+        res["data"] = st;
+    } else {
+        res["error"] = "cmd must be pagers, messages, status or info";
+    }
+    mqttPublishJson("get/result", res, false);
 }
 
 void mqttPublishInfo() {
@@ -1163,8 +1247,9 @@ void mqttPublishInfo() {
 
 // <prefix>/send: JSON like /api/send, or plain text for all pagers.
 void onMqttMessage(char* topic, byte* payload, unsigned int len) {
-    if (mqttTopic("send") != topic) return;
     String raw((const char*)payload, len);
+    if (mqttTopic("get") == topic) return mqttAnswerGet(raw);
+    if (mqttTopic("send") != topic) return;
     JsonDocument req, res;
     String text = raw, to;
     if (!deserializeJson(req, raw) && req.is<JsonObject>()) {
@@ -1207,6 +1292,7 @@ void mqttLoop() {
             mqttPublishPagers();
             mqttPublishEnv();
             mqtt.subscribe(mqttTopic("send").c_str());
+            mqtt.subscribe(mqttTopic("get").c_str());
             Serial.printf("MQTT connected to %s\n", cfg.mqttHost.c_str());
         } else {
             Serial.printf("MQTT connect to %s failed: %d\n", cfg.mqttHost.c_str(), mqtt.state());
@@ -1461,23 +1547,25 @@ void apiMessages() {
 
 void pagersJson(JsonArray arr) {
     for (auto& p : pagers) {
-        if (!p.used) continue;
-        JsonObject o = arr.add<JsonObject>();
-        if (p.id) {
-            char hex[8];
-            snprintf(hex, sizeof(hex), "%04X", p.id);
-            o["id"] = hex;
-        }
-        o["name"] = p.name;
-        if (p.reported[0] && strcmp(p.reported, p.name) != 0) o["reported"] = p.reported;
-        if (p.seen) {
-            o["rssi"] = p.rssi;
-            o["seen_s_ago"] = (millis() - p.lastSeenMs) / 1000;
-        }
-        if (p.lastSeen) o["last_seen"] = p.lastSeen;
-        if (p.batteryMv) o["battery_mv"] = p.batteryMv;
-        if (p.releasedRev && p.releasedRev != cfg.radioRev) o["outdated"] = true;
+        if (p.used) pagerJson(arr.add<JsonObject>(), p);
     }
+}
+
+void pagerJson(JsonObject o, const PagerInfo& p) {
+    if (p.id) {
+        char hex[8];
+        snprintf(hex, sizeof(hex), "%04X", p.id);
+        o["id"] = hex;
+    }
+    o["name"] = p.name;
+    if (p.reported[0] && strcmp(p.reported, p.name) != 0) o["reported"] = p.reported;
+    if (p.seen) {
+        o["rssi"] = p.rssi;
+        o["seen_s_ago"] = (millis() - p.lastSeenMs) / 1000;
+    }
+    if (p.lastSeen) o["last_seen"] = p.lastSeen;
+    if (p.batteryMv) o["battery_mv"] = p.batteryMv;
+    if (p.releasedRev && p.releasedRev != cfg.radioRev) o["outdated"] = true;
 }
 
 void apiPagers() {
@@ -1528,6 +1616,7 @@ void apiPagersPost() {
         const char* confirm = req["confirm"] | "";
         bool ok = target->name[0] ? strcmp(confirm, target->name) == 0 : strcasecmp(confirm, hex) == 0;
         if (!ok) return sendError(409, "confirm must repeat the pager name (or ID if it has no name)");
+        mqttClearPager(target->id);
         *target = PagerInfo{};
     } else {
         return sendError(400, "action must be add, rename or delete");
@@ -1536,9 +1625,7 @@ void apiPagersPost() {
     apiPagers();
 }
 
-void apiStatus() {
-    if (!authorized()) return;
-    JsonDocument doc;
+void statusJson(JsonDocument& doc) {
     char id[8];
     snprintf(id, sizeof(id), "%04X", myId);
     doc["id"] = id;
@@ -1576,6 +1663,12 @@ void apiStatus() {
         doc["time"] = buf;
     }
     doc["time_source"] = timeSource;
+}
+
+void apiStatus() {
+    if (!authorized()) return;
+    JsonDocument doc;
+    statusJson(doc);
     sendJson(200, doc);
 }
 
@@ -1914,6 +2007,11 @@ int applySettings(JsonObjectConst req, const char*& err) {
         cfg.baseName = req["base_name"].as<const char*>();
         prefs.putString("base_name", cfg.baseName);
     }
+    // A new prefix leaves the old retained topics (even "online") behind;
+    // empty them while still connected under the old prefix.
+    if (req["mqtt_topic"].is<const char*>() && cfg.mqttTopic != req["mqtt_topic"].as<const char*>()) {
+        mqttClearRetained();
+    }
     bool mqttChanged = false;
     for (const char* f : {"mqtt_host", "mqtt_user", "mqtt_pass", "mqtt_topic"}) {
         if (!req[f].is<const char*>()) continue;
@@ -2078,11 +2176,23 @@ void apiImport() {
     JsonDocument req;
     if (!readJsonBody(req)) return;
     if (strcmp(req["format"] | "", "pager-base-config") != 0) return sendError(400, "not a pager base config file");
+    // Cloning: keep what must differ between bases on one network.
+    JsonDocument settings;
+    settings.set(req["settings"]);
+    if (req["keep_identity"] | false) {
+        for (const char* f : {"base_name", "hostname", "ip_mode", "ip", "gateway", "netmask", "dns", "mqtt_topic"}) {
+            settings.remove(f);
+        }
+    }
     const char* err = nullptr;
-    int code = applySettings(req["settings"].as<JsonObjectConst>(), err);
+    int code = applySettings(settings.as<JsonObjectConst>(), err);
     if (code != 200) return sendError(code, err);
     if (req["pagers"].is<JsonArrayConst>()) {
-        for (auto& p : pagers) p = PagerInfo{};
+        // Clear every old per-pager topic; savePagers() republishes the new set.
+        for (auto& p : pagers) {
+            if (p.used) mqttClearPager(p.id);
+            p = PagerInfo{};
+        }
         int i = 0;
         for (JsonObjectConst o : req["pagers"].as<JsonArrayConst>()) {
             if (i >= kMaxPagers) break;
@@ -2316,7 +2426,7 @@ void setup() {
     splash("WiFi");
     applyTimezone();
     setupHttp();
-    mqtt.setBufferSize(4096);  // the retained pager list runs ~100 bytes per pager
+    mqtt.setBufferSize(8192);  // pager list ~100 bytes per pager; get/result up to 20 messages
     mqtt.setSocketTimeout(2);
     mqttNet.setTimeout(2000);
     mqtt.setCallback(onMqttMessage);
@@ -2392,6 +2502,7 @@ void loop() {
     checkTimeout();
 
     if (pagersDirty && millis() - lastPagersSave >= kPagersSaveMs) savePagers();
+    if (pagersLiveDirty && mqtt.connected() && millis() - lastPagersPublish >= kPagersSaveMs) mqttPublishPagers();
     if (messagesDirty && (messagesUrgent || millis() - lastMessagesSave >= kMessagesSaveMs)) saveMessages();
 
     bool idle = !current && (int32_t)(millis() - holdUntil) >= 0;
