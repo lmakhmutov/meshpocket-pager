@@ -82,6 +82,7 @@
 #include <U8g2lib.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <atomic>
 #include <esp_sntp.h>
 #include <sys/time.h>
 
@@ -181,6 +182,23 @@ int i2cFoundCount = 0;
 volatile bool rtcNeedsWrite = false;  // set when the clock is synced, written in loop()
 
 volatile bool radioIrq = false;
+TaskHandle_t txDoneTask = nullptr;  // woken by DIO1, see txDoneLoop()
+
+// loop() runs the radio logic, storage, display and sensors; the web server
+// has its own task (webTaskLoop). Both touch the message log, the pagers,
+// cfg and the OLED, so each holds stateLock while it does. loop() holds it
+// for a whole pass and gives it up only for long waits.
+SemaphoreHandle_t stateLock = nullptr;  // recursive
+TaskHandle_t loopTaskHandle = nullptr;
+struct Locked {
+    Locked() { xSemaphoreTakeRecursive(stateLock, portMAX_DELAY); }
+    ~Locked() { xSemaphoreGiveRecursive(stateLock); }
+};
+// For a long wait in code that holds stateLock exactly once.
+struct Unlocked {
+    Unlocked() { xSemaphoreGiveRecursive(stateLock); }
+    ~Unlocked() { xSemaphoreTakeRecursive(stateLock, portMAX_DELAY); }
+};
 uint16_t myId;
 uint16_t txSeq = 0;
 uint32_t freqMovedFromKHz = 0;  // set when loadSettings() had to move the frequency
@@ -192,14 +210,52 @@ uint16_t serviceSeq = 0;
 extern const uint8_t pagerUf2Start[] asm("_binary_embed_pager_uf2_start");
 extern const uint8_t pagerUf2End[] asm("_binary_embed_pager_uf2_end");
 
+// MQTT runs in its own task (mqttTaskLoop), the only user of `mqtt`, so a
+// slow or unreachable broker stalls only that task. loop() builds every
+// payload, since it owns the message log, the pagers and cfg, and queues it.
 WiFiClient mqttNet;
 PubSubClient mqtt(mqttNet);
-uint32_t mqttLastTry = 0;
-// A failed connect blocks the loop for a few seconds (TCP connect, DNS), so
-// retries back off from 15 s to 5 min while the broker stays unreachable.
+constexpr size_t kMqttBufferSize = 8192;  // pager list ~100 bytes per pager; get/result up to 20 messages
+// Retries back off from 15 s to 5 min while the broker stays unreachable.
 constexpr uint32_t kMqttRetryMinMs = 15000;
 constexpr uint32_t kMqttRetryMaxMs = 5 * 60000;
-uint32_t mqttRetryMs = kMqttRetryMinMs;
+constexpr int kMqttOutQueue = 64;
+constexpr int kMqttInQueue = 32;
+// Per-pager topics are queued only while fewer than this many publishes wait,
+// so a republish of every pager never holds them all on the heap at once.
+constexpr UBaseType_t kMqttTrickleBelow = 8;
+
+// A copy of the broker settings, so the MQTT task never reads cfg.
+struct MqttConf {
+    String host, user, pass, clientId, statusTopic, resultTopic;
+    uint16_t port = 0;
+    String subs[3];
+};
+struct MqttCmd {
+    String topic, payload;
+    bool retain = false;
+    MqttConf* conf = nullptr;  // set: a new broker config instead of a publish
+};
+struct MqttIn {
+    String topic, payload;
+};
+QueueHandle_t mqttOut = nullptr;  // loop() -> task, MqttCmd*
+QueueHandle_t mqttIn = nullptr;   // task -> loop(), MqttIn*
+MqttCmd* mqttCfgPending = nullptr;  // a Configure that did not fit the queue yet
+std::atomic<bool> mqttUp{false};
+std::atomic<bool> mqttJustConnected{false};  // loop() republishes the retained state
+std::atomic<uint32_t> mqttDropped{0};
+int mqttPagerCursor = -1;  // next pagers[] index for the per-pager state topics, -1 = done
+int mqttHaCursor = -1;     // the same for the Home Assistant pager configs
+// Retained per-pager topics to empty, also a few at a time: a prefix change
+// or turning Home Assistant off can mean ~130 publishes. A new broker config
+// waits until this is done, so the old session sends all of it.
+struct {
+    int next = -1;    // pagers[] index, -1 = idle
+    String prefix;    // non-empty: empty <prefix>pager/XXXX
+    bool ha = false;  // remove the Home Assistant pager entities
+} mqttWipe;
+bool mqttWipeSending = false;  // lets the wipe out after mqttConfigure() closed the old session
 
 // Everything the user can change, kept in NVS.
 struct {
@@ -304,6 +360,7 @@ PagerInfo pagers[kMaxPagers];
 // of packets from new IDs cannot wear out the flash. Edits from the web
 // are saved at once.
 bool pagersDirty = false;
+bool pagersUrgent = false;  // save on the next loop() pass
 uint32_t lastPagersSave = 0;
 constexpr uint32_t kPagersSaveMs = 60000;
 
@@ -357,7 +414,12 @@ void setStatus(const char* fmt, ...) {
 }
 String serialLine;
 
-void IRAM_ATTR onRadioIrq() { radioIrq = true; }
+void IRAM_ATTR onRadioIrq() {
+    radioIrq = true;
+    BaseType_t woken = pdFALSE;
+    if (txDoneTask) vTaskNotifyGiveFromISR(txDoneTask, &woken);
+    portYIELD_FROM_ISR(woken);
+}
 
 Outgoing* findBySeq(uint16_t seq) {
     Outgoing& m = msgLog[seq % kLogSize];
@@ -398,13 +460,20 @@ uint32_t nowUnix() {
 
 // Writes JSON to a temp file and renames it, so a power cut mid-write
 // leaves the previous file intact.
+// The doc is a copy of the state, so loop() writes without stateLock: a
+// flash write can take most of a second. Only loop() writes files (the web
+// task defers to it, see savePagers()).
 bool writeJsonFile(const char* path, JsonDocument& doc) {
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    bool onLoop = me == loopTaskHandle && xSemaphoreGetMutexHolder(stateLock) == me;
+    if (onLoop) xSemaphoreGiveRecursive(stateLock);
     String tmp = String(path) + ".tmp";
     File f = LittleFS.open(tmp, "w");
-    if (!f) return false;
-    bool ok = serializeJson(doc, f) > 0;
-    f.close();
-    return ok && LittleFS.rename(tmp, path);
+    bool ok = f && serializeJson(doc, f) > 0;
+    if (f) f.close();
+    ok = ok && LittleFS.rename(tmp, path);
+    if (onLoop) xSemaphoreTakeRecursive(stateLock, portMAX_DELAY);
+    return ok;
 }
 
 bool readJsonFile(const char* path, JsonDocument& doc) {
@@ -423,6 +492,11 @@ void mqttClearPager(uint16_t id);
 bool pagersLiveDirty = false;
 
 void savePagers() {
+    if (xTaskGetCurrentTaskHandle() != loopTaskHandle) {
+        // From the web task: loop() writes it at once, without stateLock.
+        pagersDirty = pagersUrgent = true;
+        return;
+    }
     JsonDocument doc;
     JsonArray arr = doc.to<JsonArray>();
     for (auto& p : pagers) {
@@ -434,8 +508,8 @@ void savePagers() {
         o["last_seen"] = p.lastSeen;
         o["fp"] = p.releasedFp;
     }
+    pagersDirty = pagersUrgent = false;  // before the write: a change made during it marks it again
     if (!writeJsonFile(kPagersFile, doc)) Serial.println("pagers: save failed");
-    pagersDirty = false;
     mqttPublishPagers();
     mqttHaPublish();  // pager names and the device list may have changed
     lastPagersSave = millis();
@@ -804,7 +878,10 @@ void enterApMode() {
     setNet(Net::ApOnly);
 }
 
+bool wifiScanning = false;  // set by apiWifiScan(); the WiFi driver is not thread-safe
+
 void netLoop() {
+    if (wifiScanning) return;
     bool connected = WiFi.status() == WL_CONNECTED;
     uint32_t inState = millis() - netSince;
 
@@ -886,11 +963,14 @@ void netLoop() {
             prefs.putBool("static_ip", false);
             setStatus("сброс: DHCP, токен");
             // Also confirm with three flashes, in case the screen is off.
-            for (int i = 0; i < 3; i++) {
-                digitalWrite(kLed, HIGH);
-                delay(150);
-                digitalWrite(kLed, LOW);
-                delay(150);
+            {
+                Unlocked u;
+                for (int i = 0; i < 3; i++) {
+                    digitalWrite(kLed, HIGH);
+                    delay(150);
+                    digitalWrite(kLed, LOW);
+                    delay(150);
+                }
             }
             draw();
         }
@@ -898,8 +978,6 @@ void netLoop() {
         prgDown = 0;
         tokenCleared = false;
     }
-
-    if (apActive()) dns.processNextRequest();
 }
 
 // ---- Sensor ----
@@ -1005,6 +1083,22 @@ bool readSensor() {
 
 void listen() { radio.startReceive(); }
 
+// The packet on air. startTransmit() returns at once, so the web server and
+// MQTT keep running during a 1-16 s send. While `active` and not `done`, only
+// txDoneLoop() may touch the radio; loop() takes it back in radioLoop().
+struct {
+    std::atomic<bool> active{false};
+    std::atomic<bool> done{false};
+    bool timedOut = false;
+    pager::Type type = pager::Type::Msg;
+    uint16_t seq = 0;
+    uint32_t startedAt = 0, timeoutMs = 0, doneAt = 0;
+    uint32_t waitMs = 0;  // ACK/Pong window, counted from TX done
+} txNow;
+bool radioConfigPending = false;  // settings changed during a TX, applied after it
+
+bool radioFree() { return !txNow.active; }
+
 // ---- Airtime ----
 
 // Our own TX time over the last hour, in one-minute buckets, checked against
@@ -1047,9 +1141,11 @@ uint32_t packetAirtimeMs(size_t payloadLen) {
 enum class Tx { Sent, Busy, OverBudget, TooLong };
 
 // Checks the duty-cycle budget and listens before talking (CAD), then
-// sends. Back to RX straight after the TX, before any bookkeeping (MQTT,
-// OLED): a pager answers within ~10-15 ms with a short preamble.
+// starts the TX and returns. Sent means started: txDoneLoop() puts the radio
+// back in RX when DIO1 reports TX done.
+// NOTE: CAD blocks for ~2 symbols (10 ms at SF9, ~100 ms at SF12).
 Tx radioSend(const pager::Packet& pkt) {
+    if (txNow.active) return Tx::Busy;
     uint32_t ms = packetAirtimeMs(pkt.len);
     uint32_t limit = airtimeLimitMs();
     if (limit && ms > limit) return Tx::TooLong;
@@ -1066,14 +1162,29 @@ Tx radioSend(const pager::Packet& pkt) {
     }
     uint8_t buf[pager::kMaxPacket];
     size_t n = cipher.seal(pkt, buf, sizeof(buf));
-    digitalWrite(kLed, HIGH);
-    int16_t st = radio.transmit(buf, n);
-    digitalWrite(kLed, LOW);
+    txNow.type = pkt.type;
+    txNow.seq = pkt.seq;
+    txNow.startedAt = millis();
+    txNow.timeoutMs = ms + ms / 2 + 1000;  // the estimate is close; this only catches a stuck radio
+    txNow.waitMs = 0;
+    txNow.done = false;
     radio.setDio1Action(onRadioIrq);
-    listen();
+    int16_t st = radio.startTransmit(buf, n);
+    if (st != RADIOLIB_ERR_NONE) {
+        // Nothing went on air: retried like a busy channel, no airtime charged.
+        Serial.printf("tx failed: %d\n", st);
+        setStatus("радио: ошибка %d", st);
+        listen();
+        return Tx::Busy;
+    }
+    // After startTransmit(), so txDoneLoop() never talks to the radio in the
+    // middle of it. It reads TX_DONE from the chip, so an edge that came
+    // earlier is not lost.
+    digitalWrite(kLed, HIGH);
+    txNow.active = true;
+    xTaskNotifyGive(txDoneTask);
     airtimeUsedMs();  // rolls the buckets forward to now
     airtimeBuckets[airtimeMinute % 60] += ms;
-    if (st != RADIOLIB_ERR_NONE) Serial.printf("tx failed: %d\n", st);
     return Tx::Sent;
 }
 
@@ -1175,8 +1286,6 @@ void transmit(Outgoing& m) {
     pkt.seq = m.seq;
     pkt.nonce = esp_random();
     pkt.len = pager::encodeText(m.text, pkt.payload, pager::kMaxPayload);
-    // NOTE: transmit() blocks for ~1.2 s and the web server stalls meanwhile.
-    // startTransmit() plus the TX-done IRQ would avoid that.
     Tx r = radioSend(pkt);
     if (r == Tx::Busy && !m.busySince) m.busySince = millis();
     if (r == Tx::OverBudget) m.busySince = 0;  // waiting for budget is not a busy channel
@@ -1210,7 +1319,8 @@ void transmit(Outgoing& m) {
     uint32_t slot = pager::ackSlotMs(modem());
     uint32_t wait = slot + kAckMarginMs + esp_random() % 1500;
     if (m.dst == pager::kBroadcast) wait += (pager::kBroadcastAckSlots - 1) * slot;
-    m.deadline = millis() + wait;
+    txNow.waitMs = wait;
+    m.deadline = millis() + wait;  // radioLoop() moves it to TX done + wait
     setStatus("#%03u отправка %d/%d", m.seq % 1000, m.tries, kMaxTries);
     draw();
 }
@@ -1231,9 +1341,9 @@ void saveMessages() {
         o["created"] = m.created;
         o["text"] = m.text;
     }
-    if (!writeJsonFile(kMessagesFile, doc)) Serial.println("messages: save failed");
-    messagesDirty = messagesUrgent = false;
+    messagesDirty = messagesUrgent = false;  // before the write, as in savePagers()
     lastMessagesSave = millis();
+    if (!writeJsonFile(kMessagesFile, doc)) Serial.println("messages: save failed");
 }
 
 // Restores the log after a reboot. Messages that were queued or on air go
@@ -1364,7 +1474,8 @@ void rangeTestStep() {
     rangeTest.results[rangeTest.sent] = RangePing{};
     rangeTest.sent++;
     rangeTest.waiting = true;
-    rangeTest.deadline = millis() + pager::ackSlotMs(modem()) + kAckMarginMs;
+    txNow.waitMs = pager::ackSlotMs(modem()) + kAckMarginMs;
+    rangeTest.deadline = millis() + txNow.waitMs;  // radioLoop() moves it to TX done + wait
     rangeTest.nextAt = millis() + rangeTest.intervalS * 1000UL;
     setStatus("тест %d/%d", rangeTest.sent, rangeTest.count);
 }
@@ -1388,24 +1499,38 @@ String mqttTopic(const char* sub) {
     return prefix + "/" + sub;
 }
 
+// Queues one publish for the MQTT task; dropped while it is not connected
+// or while a new broker config waits to go in first.
+void mqttSend(const String& topic, const String& payload, bool retain) {
+    if (!mqttWipeSending && (!mqttUp || mqttCfgPending)) return;
+    auto* c = new MqttCmd;
+    c->topic = topic;
+    c->payload = payload;
+    c->retain = retain;
+    if (xQueueSend(mqttOut, &c, 0) != pdTRUE) {
+        delete c;
+        mqttDropped++;
+    }
+}
+
 void mqttPublishJson(const char* sub, JsonDocument& doc, bool retain) {
-    if (!mqtt.connected()) return;
+    if (!mqttUp) return;
     String out;
     serializeJson(doc, out);
-    mqtt.publish(mqttTopic(sub).c_str(), out.c_str(), retain);
+    mqttSend(mqttTopic(sub), out, retain);
 }
 
 void messageJson(JsonObject o, const Outgoing& m);  // shared with /api/messages
 
 void mqttPublishMessage(const Outgoing& m) {
-    if (!mqtt.connected()) return;
+    if (!mqttUp) return;
     JsonDocument doc;
     messageJson(doc.to<JsonObject>(), m);
     mqttPublishJson("message", doc, false);
 }
 
 void mqttPublishEnv() {
-    if (!mqtt.connected() || isnan(env.tempC)) return;
+    if (!mqttUp || isnan(env.tempC)) return;
     JsonDocument doc;
     doc["temp_c"] = round(env.tempC * 10) / 10;
     if (!isnan(env.humidity)) doc["humidity"] = round(env.humidity * 10) / 10;
@@ -1430,33 +1555,35 @@ String pagerTopic(uint16_t id) {
 void mqttPublishPagers() {
     pagersLiveDirty = false;
     lastPagersPublish = millis();
-    if (!mqtt.connected()) return;
+    if (!mqttUp) return;
     JsonDocument doc;
     pagersJson(doc.to<JsonArray>(), false);
     mqttPublishJson("pagers", doc, true);
-    for (auto& p : pagers) {
-        if (!p.used || !p.id) continue;
-        JsonDocument one;
-        pagerJson(one.to<JsonObject>(), p, false);
-        mqttPublishJson(pagerTopic(p.id).c_str(), one, true);
-    }
+    mqttPagerCursor = 0;  // per-pager topics follow from mqttLoop()
+}
+
+void mqttPublishPager(const PagerInfo& p) {
+    JsonDocument one;
+    pagerJson(one.to<JsonObject>(), p, false);
+    mqttPublishJson(pagerTopic(p.id).c_str(), one, true);
 }
 
 void haRemovePager(uint16_t id);
 
 void mqttClearPager(uint16_t id) {
-    if (!mqtt.connected() || !id) return;
-    mqtt.publish(mqttTopic(pagerTopic(id).c_str()).c_str(), "", true);
+    if (!mqttUp || !id) return;
+    mqttSend(mqttTopic(pagerTopic(id).c_str()), "", true);
     if (cfg.haDiscovery) haRemovePager(id);
 }
 
 // Empties everything retained under the current prefix.
 void mqttClearRetained() {
-    if (!mqtt.connected()) return;
-    for (const char* sub : {"status", "info", "env", "pagers"}) mqtt.publish(mqttTopic(sub).c_str(), "", true);
-    for (auto& p : pagers) {
-        if (p.used) mqttClearPager(p.id);
-    }
+    // A config still pending means a wipe of the real old prefix is running.
+    if (!mqttUp || mqttCfgPending) return;
+    for (const char* sub : {"status", "info", "env", "pagers"}) mqttSend(mqttTopic(sub), "", true);
+    mqttWipe.next = 0;  // per-pager topics follow from mqttLoop()
+    mqttWipe.prefix = mqttTopic("");
+    mqttWipe.ha |= cfg.haDiscovery;
 }
 
 // <prefix>/get: a snapshot on request.
@@ -1476,7 +1603,7 @@ void mqttAnswerGet(const String& raw) {
     } else if (cmd == "messages") {
         // Stop before the reply outgrows one MQTT packet; long Russian texts
         // are ~550 bytes of JSON each.
-        const size_t limit = mqtt.getBufferSize() - mqttTopic("get/result").length() - 64;
+        const size_t limit = kMqttBufferSize - mqttTopic("get/result").length() - 64;
         JsonArray arr = res["data"].to<JsonArray>();
         for (int i = 0; i < kLogSize && (int)arr.size() < count; i++) {
             Outgoing* m = findBySeq(txSeq - i);
@@ -1522,12 +1649,12 @@ void haPublish(const char* component, const String& objectId, JsonDocument& doc)
     String topic = String("homeassistant/") + component + "/" + objectId + "/config";
     String out;
     serializeJson(doc, out);
-    mqtt.publish(topic.c_str(), out.c_str(), true);
+    mqttSend(topic, out, true);
 }
 
 void haRemove(const char* component, const String& objectId) {
     String topic = String("homeassistant/") + component + "/" + objectId + "/config";
-    mqtt.publish(topic.c_str(), "", true);
+    mqttSend(topic, "", true);
 }
 
 void haBaseDevice(JsonObject dev) {
@@ -1595,7 +1722,7 @@ void haRemovePager(uint16_t id) {
 // the registry changes; retained so Home Assistant picks them up after a
 // restart.
 void mqttHaPublish() {
-    if (!cfg.haDiscovery || !mqtt.connected()) return;
+    if (!cfg.haDiscovery || !mqttUp) return;
     String id = haBaseId();
     JsonDocument all;
     haCommon(all, id + "_all", "Всем пейджерам");
@@ -1624,16 +1751,13 @@ void mqttHaPublish() {
             haPublish("sensor", id + "_" + sn.key, d);
         }
     }
-    for (auto& p : pagers) {
-        if (p.used && p.id) haPagerConfigs(p);
-    }
+    mqttHaCursor = 0;  // pager devices follow from mqttLoop()
 }
 
 // <prefix>/send: JSON like /api/send, or plain text for all pagers.
 // <prefix>/send/<pager>: text to that pager (ID or name), as Home Assistant's
 // notify entities send it.
-void onMqttMessage(char* topic, byte* payload, unsigned int len) {
-    String raw((const char*)payload, len);
+void handleMqttMessage(const String& topic, const String& raw) {
     if (mqttTopic("get") == topic) return mqttAnswerGet(raw);
     String sendPrefix = mqttTopic("send/");
     String t = topic;
@@ -1664,42 +1788,168 @@ void onMqttMessage(char* topic, byte* payload, unsigned int len) {
     mqttPublishJson("send/result", res, false);
 }
 
-// Connects when WiFi is up and a broker is set.
-// NOTE: connect() blocks for 3-5 s when the broker is unreachable and the
-// radio loop waits meanwhile (packets stay in the radio FIFO); the backoff
-// keeps that rare.
-void mqttLoop() {
-    if (cfg.mqttHost.isEmpty() || WiFi.status() != WL_CONNECTED) {
+MqttConf mqttConf;  // owned by the MQTT task
+
+// Runs in the MQTT task, inside mqtt.loop(): hands the message to loop().
+void onMqttMessage(char* topic, byte* payload, unsigned int len) {
+    if (mqttConf.resultTopic == topic) return;  // our own reply, matched by send/+
+    auto* m = new MqttIn;
+    m->topic = topic;
+    m->payload = String((const char*)payload, len);
+    if (xQueueSend(mqttIn, &m, 0) != pdTRUE) {
+        delete m;
+        // loop() is stuck (a channel scan, a flash write): tell a sender.
+        if (mqttConf.subs[1] != topic) {
+            mqtt.publish(mqttConf.resultTopic.c_str(), "{\"error\":\"base busy, try again\"}", false);
+        }
+    }
+}
+
+// The MQTT task: connects when WiFi is up and a broker is set, sends what
+// loop() queued, and keeps the session alive. Blocking here (DNS, TCP
+// connect, a stalled socket) delays nothing else.
+void mqttTaskLoop(void*) {
+    MqttConf& conf = mqttConf;
+    uint32_t lastTry = 0, retryMs = kMqttRetryMinMs;
+    auto goOffline = [&](bool sayOffline) {
         if (mqtt.connected()) {
             // A clean disconnect does not fire the last will; say it ourselves.
-            mqtt.publish(mqttTopic("status").c_str(), "offline", true);
+            if (sayOffline) mqtt.publish(conf.statusTopic.c_str(), "offline", true);
             mqtt.disconnect();
         }
+        mqttUp = false;
+    };
+    for (;;) {
+        MqttCmd* c;
+        if (xQueueReceive(mqttOut, &c, pdMS_TO_TICKS(10)) == pdTRUE) {
+            do {
+                if (c->conf) {
+                    // A new prefix: loop() has just emptied the old status
+                    // topic, and a retained "offline" would bring it back.
+                    goOffline(c->conf->statusTopic == conf.statusTopic);
+                    conf = std::move(*c->conf);
+                    delete c->conf;
+                    lastTry = 0;
+                    retryMs = kMqttRetryMinMs;
+                } else if (mqtt.connected()) {
+                    mqtt.publish(c->topic.c_str(), c->payload.c_str(), c->retain);
+                }
+                delete c;
+            } while (xQueueReceive(mqttOut, &c, 0) == pdTRUE);
+        }
+        if (conf.host.isEmpty() || WiFi.status() != WL_CONNECTED) {
+            goOffline(true);
+            continue;
+        }
+        if (!mqtt.connected()) {
+            mqttUp = false;
+            if (lastTry && millis() - lastTry <= retryMs) continue;
+            lastTry = millis() | 1;
+            mqtt.setServer(conf.host.c_str(), conf.port);
+            bool ok = mqtt.connect(conf.clientId.c_str(), conf.user.isEmpty() ? nullptr : conf.user.c_str(),
+                                   conf.pass.isEmpty() ? nullptr : conf.pass.c_str(), conf.statusTopic.c_str(), 0,
+                                   true, "offline");
+            retryMs = ok ? kMqttRetryMinMs : min(retryMs * 2, kMqttRetryMaxMs);
+            if (!ok) {
+                Serial.printf("MQTT connect to %s failed: %d\n", conf.host.c_str(), mqtt.state());
+                continue;
+            }
+            mqtt.publish(conf.statusTopic.c_str(), "online", true);
+            for (auto& t : conf.subs) mqtt.subscribe(t.c_str());
+            Serial.printf("MQTT connected to %s\n", conf.host.c_str());
+            mqttUp = true;
+            mqttJustConnected = true;
+        }
+        mqtt.loop();
+    }
+}
+
+// Hands the broker settings to the MQTT task, which drops the session (with
+// "offline") and reconnects. Queued behind earlier publishes, so retained
+// topics cleared under the old prefix go out first.
+void mqttConfigure() {
+    if (mqttCfgPending) delete mqttCfgPending->conf;
+    delete mqttCfgPending;  // superseded
+    auto* c = new MqttCmd;
+    auto* f = c->conf = new MqttConf;
+    f->host = cfg.mqttHost;
+    f->port = cfg.mqttPort;
+    f->user = cfg.mqttUser;
+    f->pass = cfg.mqttPass;
+    f->clientId = apSsid;
+    f->statusTopic = mqttTopic("status");
+    f->resultTopic = mqttTopic("send/result");
+    f->subs[0] = mqttTopic("send");
+    f->subs[1] = mqttTopic("get");
+    f->subs[2] = mqttTopic("send/+");
+    mqttUp = false;  // nothing more for the old session
+    mqttCfgPending = c;
+    if (mqttWipe.next < 0 && xQueueSend(mqttOut, &mqttCfgPending, 0) == pdTRUE) mqttCfgPending = nullptr;
+}
+
+// loop() side: commands from the broker, and the retained state after a
+// (re)connect.
+void mqttLoop() {
+    // Session lost with no new config to wait for: whatever the task dropped
+    // meanwhile is gone, so start over after the reconnect.
+    if (!mqttUp && !mqttCfgPending && mqttWipe.next > 0) mqttWipe.next = 0;
+    mqttWipeSending = true;
+    while (mqttWipe.next >= 0 && (mqttUp || mqttCfgPending) && uxQueueMessagesWaiting(mqttOut) < kMqttTrickleBelow) {
+        if (mqttWipe.next >= kMaxPagers) {
+            mqttWipe.next = -1;
+            mqttWipe.prefix = "";
+            mqttWipe.ha = false;
+            break;
+        }
+        const PagerInfo& p = pagers[mqttWipe.next++];
+        if (!p.used || !p.id) continue;
+        if (!mqttWipe.prefix.isEmpty()) mqttSend(mqttWipe.prefix + pagerTopic(p.id), "", true);
+        if (mqttWipe.ha) haRemovePager(p.id);
+    }
+    mqttWipeSending = false;
+    if (mqttWipe.next < 0 && mqttCfgPending && xQueueSend(mqttOut, &mqttCfgPending, 0) == pdTRUE) {
+        mqttCfgPending = nullptr;
+    }
+    MqttIn* m;
+    while (xQueueReceive(mqttIn, &m, 0) == pdTRUE) {
+        handleMqttMessage(m->topic, m->payload);
+        delete m;
+    }
+    // A full queue lost something, maybe a retained topic: once it drains,
+    // send all retained state again, as after a reconnect.
+    static uint32_t droppedSeen = 0;
+    static bool republish = false;
+    uint32_t dropped = mqttDropped;
+    if (dropped != droppedSeen) {
+        Serial.printf("MQTT queue full, %u messages dropped so far\n", dropped);
+        droppedSeen = dropped;
+        republish = true;
+    }
+    if (mqttJustConnected.exchange(false) || (republish && mqttUp && !uxQueueMessagesWaiting(mqttOut))) {
+        republish = false;
+        mqttPublishInfo();
+        mqttPublishPagers();
+        mqttPublishEnv();
+        mqttHaPublish();
+    }
+    if (!mqttUp) {
+        mqttPagerCursor = mqttHaCursor = -1;  // a reconnect starts them over
         return;
     }
-    if (!mqtt.connected() && (millis() - mqttLastTry > mqttRetryMs || !mqttLastTry)) {
-        mqttLastTry = millis() | 1;
-        mqtt.setServer(cfg.mqttHost.c_str(), cfg.mqttPort);
-        String status = mqttTopic("status");
-        bool ok = mqtt.connect(apSsid, cfg.mqttUser.isEmpty() ? nullptr : cfg.mqttUser.c_str(),
-                               cfg.mqttPass.isEmpty() ? nullptr : cfg.mqttPass.c_str(), status.c_str(), 0, true,
-                               "offline");
-        mqttRetryMs = ok ? kMqttRetryMinMs : min(mqttRetryMs * 2, kMqttRetryMaxMs);
-        if (ok) {
-            mqtt.publish(status.c_str(), "online", true);
-            mqttPublishInfo();
-            mqttPublishPagers();
-            mqttPublishEnv();
-            mqtt.subscribe(mqttTopic("send").c_str());
-            mqtt.subscribe(mqttTopic("get").c_str());
-            mqtt.subscribe(mqttTopic("send/+").c_str());
-            mqttHaPublish();
-            Serial.printf("MQTT connected to %s\n", cfg.mqttHost.c_str());
-        } else {
-            Serial.printf("MQTT connect to %s failed: %d\n", cfg.mqttHost.c_str(), mqtt.state());
+    while (uxQueueMessagesWaiting(mqttOut) < kMqttTrickleBelow && (mqttPagerCursor >= 0 || mqttHaCursor >= 0)) {
+        int& cur = mqttPagerCursor >= 0 ? mqttPagerCursor : mqttHaCursor;
+        if (cur >= kMaxPagers) {
+            cur = -1;
+            continue;
+        }
+        const PagerInfo& p = pagers[cur++];
+        if (!p.used || !p.id) continue;
+        if (&cur == &mqttPagerCursor) {
+            mqttPublishPager(p);
+        } else if (cfg.haDiscovery) {
+            haPagerConfigs(p);
         }
     }
-    mqtt.loop();
 }
 
 void handlePacket() {
@@ -1804,6 +2054,62 @@ void handlePacket() {
     draw();
 }
 
+// Ends a TX the moment DIO1 reports it done: a pager answers within ~10-15 ms
+// with a short preamble, and loop() may be waiting for stateLock or busy with
+// a pass. Runs above loop() on its core, so it preempts it.
+void txDoneLoop(void*) {
+    for (;;) {
+        uint32_t wait = portMAX_DELAY;
+        if (txNow.active && !txNow.done) {
+            uint32_t spent = millis() - txNow.startedAt;
+            wait = spent >= txNow.timeoutMs ? 0 : pdMS_TO_TICKS(txNow.timeoutMs - spent);
+        }
+        ulTaskNotifyTake(pdTRUE, wait);
+        if (!txNow.active || txNow.done) continue;
+        bool sent = radio.getIrqFlags() & RADIOLIB_SX126X_IRQ_TX_DONE;
+        bool late = millis() - txNow.startedAt >= txNow.timeoutMs;
+        // An edge without TX_DONE is left over from RX or CAD, or it is the
+        // "TX started" notification from radioSend().
+        if (!sent && !late) continue;
+        radio.finishTransmit();
+        radioIrq = false;  // before RX, so the next edge is a real packet
+        listen();
+        digitalWrite(kLed, LOW);
+        txNow.timedOut = !sent;
+        txNow.doneAt = millis();
+        txNow.done = true;
+    }
+}
+
+// Called from loop(): after TX done, starts the ACK/Pong window from the real
+// end of the packet and hands the radio back to loop().
+// NOTE: a received packet waits in the SX1262 until loop() gets here, and a
+// second one overwrites it. A radio task that reads packets as they land
+// would fix that.
+void radioLoop() {
+    if (txNow.active) {
+        if (!txNow.done) return;
+        txNow.active = false;
+        if (txNow.timedOut) Serial.println("tx timeout");
+        uint32_t until = txNow.doneAt + txNow.waitMs;
+        if (txNow.type == pager::Type::Msg && current && current->seq == txNow.seq) {
+            current->deadline = until;
+        } else if (txNow.type == pager::Type::Ping && rangeTest.waiting && rangeTest.seq == txNow.seq) {
+            rangeTest.deadline = until;
+        }
+        if (radioConfigPending) {
+            radioConfigPending = false;
+            applyRadioConfig();
+            listen();
+        }
+    }
+    if (radioIrq) {
+        radioIrq = false;
+        handlePacket();
+        listen();
+    }
+}
+
 void checkTimeout() {
     if (!current || (int32_t)(millis() - current->deadline) < 0) return;
     if (current->tries < kMaxTries || current->state == State::Queued) {
@@ -1834,38 +2140,41 @@ void runScan() {
             scanFreqs[scanCount++] = f;
         }
     }
-    for (int ch = 0; ch < scanCount; ch++) {
+    for (int ch = 0; ch < scanCount && !rebootRequested; ch++) {
         scanChannelNow = ch;
-        ScanResult& r = scanResults[ch];
-        r = ScanResult{};
+        scanResults[ch] = ScanResult{};
         setStatus("скан %d/%d", ch + 1, scanCount);
         draw();
+        uint32_t khz = scanFreqs[ch];
 
-        radio.standby();
-        radio.setFrequency(pager::freqMHz(scanFreqs[ch]));
-        radio.startReceive();
-        double sum = 0;
-        int samples = 0;
-        uint32_t t0 = millis();
-        while (millis() - t0 < kScanRssiMs) {
-            float v = radio.getRSSI(false);
-            sum += v;
-            samples++;
-            if (v > r.rssiMax) r.rssiMax = v;
-            server.handleClient();
-            if (apActive()) dns.processNextRequest();
-            delay(10);
-        }
-        r.rssiAvg = samples ? sum / samples : 0;
+        // Measured without stateLock, so the web server keeps answering;
+        // applySettings() refuses radio changes while the scan runs.
+        ScanResult r{};
+        {
+            Unlocked u;
+            radio.standby();
+            radio.setFrequency(pager::freqMHz(khz));
+            radio.startReceive();
+            double sum = 0;
+            int samples = 0;
+            uint32_t t0 = millis();
+            while (millis() - t0 < kScanRssiMs) {
+                float v = radio.getRSSI(false);
+                sum += v;
+                samples++;
+                if (v > r.rssiMax) r.rssiMax = v;
+                delay(10);
+            }
+            r.rssiAvg = samples ? sum / samples : 0;
 
-        t0 = millis();
-        while (millis() - t0 < kScanCadMs) {
-            int16_t st = radio.scanChannel();
-            r.cadTries++;
-            if (st == RADIOLIB_LORA_DETECTED) r.cadHits++;
-            server.handleClient();
-            if (apActive()) dns.processNextRequest();
+            t0 = millis();
+            while (millis() - t0 < kScanCadMs) {
+                int16_t st = radio.scanChannel();
+                r.cadTries++;
+                if (st == RADIOLIB_LORA_DETECTED) r.cadHits++;
+            }
         }
+        scanResults[ch] = r;
     }
     scanChannelNow = -1;
     scanState = ScanState::Done;
@@ -1881,10 +2190,46 @@ void runScan() {
 
 bool viaAp() { return apActive() && server.client().localIP() == WiFi.softAPIP(); }
 
+// Handlers run under stateLock and leave their answer here; locked() sends
+// it after giving the lock up, so a slow client never holds loop() back.
+struct {
+    int code = 0;
+    const char* type = nullptr;
+    String body;
+} webReply;
+
+void reply(int code, const char* type, const String& body) {
+    webReply.code = code;
+    webReply.type = type;
+    webReply.body = body;
+}
+
+void flushReply() {
+    if (webReply.code) server.send(webReply.code, webReply.type, webReply.body);
+    webReply.code = 0;
+    webReply.body = String();
+}
+
+WebServer::THandlerFunction locked(void (*handler)()) {
+    return [handler] {
+        webReply.code = 0;
+        {
+            Locked lk;
+            if (rebootRequested) {
+                // loop() is saving and restarting; a change now would be lost.
+                reply(503, "application/json", "{\"error\":\"rebooting\"}");
+            } else {
+                handler();
+            }
+        }
+        flushReply();
+    };
+}
+
 bool authorized() {
     if (cfg.apiToken.isEmpty()) return true;
     if (server.header("Authorization") == "Bearer " + cfg.apiToken) return true;
-    server.send(401, "application/json", "{\"error\":\"unauthorized\"}");
+    reply(401, "application/json", "{\"error\":\"unauthorized\"}");
     return false;
 }
 
@@ -1892,11 +2237,11 @@ bool authorized() {
 // user happens to open cannot post here with a plain HTML form.
 bool readJsonBody(JsonDocument& req) {
     if (!server.header("Content-Type").startsWith("application/json")) {
-        server.send(415, "application/json", "{\"error\":\"Content-Type must be application/json\"}");
+        reply(415, "application/json", "{\"error\":\"Content-Type must be application/json\"}");
         return false;
     }
     if (deserializeJson(req, server.arg("plain"))) {
-        server.send(400, "application/json", "{\"error\":\"body must be JSON\"}");
+        reply(400, "application/json", "{\"error\":\"body must be JSON\"}");
         return false;
     }
     return true;
@@ -1905,7 +2250,7 @@ bool readJsonBody(JsonDocument& req) {
 void sendJson(int code, JsonDocument& doc) {
     String out;
     serializeJson(doc, out);
-    server.send(code, "application/json", out);
+    reply(code, "application/json", out);
 }
 
 void sendError(int code, const char* msg) {
@@ -2084,7 +2429,7 @@ void statusJson(JsonDocument& doc) {
     doc["wifi_rssi"] = WiFi.RSSI();
     doc["firmware_built"] = __DATE__ " " __TIME__;
     doc["pager_firmware_bytes"] = (uint32_t)(pagerUf2End - pagerUf2Start);
-    doc["mqtt_connected"] = mqtt.connected();
+    doc["mqtt_connected"] = (bool)mqttUp;
     doc["queued"] = queuedCount();
     doc["uptime_s"] = millis() / 1000;
     doc["freq_mhz"] = pager::freqMHz(cfg.freqKHz);
@@ -2169,7 +2514,7 @@ void settingsJson(JsonDocument& doc) {
     doc["mqtt_user"] = cfg.mqttUser;
     doc["mqtt_pass_set"] = !cfg.mqttPass.isEmpty();
     doc["mqtt_topic"] = cfg.mqttTopic;
-    doc["mqtt_connected"] = mqtt.connected();
+    doc["mqtt_connected"] = (bool)mqttUp;
     doc["ha_discovery"] = cfg.haDiscovery;
     doc["oled_off_min"] = cfg.oledOffMin;
     doc["ip_mode"] = cfg.staticIp ? "static" : "dhcp";
@@ -2490,7 +2835,7 @@ int applySettings(JsonObjectConst req, const char*& err) {
     if (!req["ha_discovery"].isNull() && req["ha_discovery"].as<bool>() != cfg.haDiscovery) {
         cfg.haDiscovery = req["ha_discovery"].as<bool>();
         prefs.putBool("ha_disc", cfg.haDiscovery);
-        if (mqtt.connected()) {
+        if (mqttUp) {
             if (cfg.haDiscovery) {
                 mqttHaPublish();
             } else {
@@ -2498,9 +2843,8 @@ int applySettings(JsonObjectConst req, const char*& err) {
                 String id = haBaseId();
                 haRemove("notify", id + "_all");
                 for (const char* k : {"temp_c", "humidity", "pressure_hpa"}) haRemove("sensor", id + "_" + k);
-                for (auto& p : pagers) {
-                    if (p.used && p.id) haRemovePager(p.id);
-                }
+                mqttWipe.next = 0;  // pager entities follow from mqttLoop()
+                mqttWipe.ha = true;
             }
         }
     }
@@ -2525,15 +2869,16 @@ int applySettings(JsonObjectConst req, const char*& err) {
         mqttChanged = true;
     }
     if (mqttChanged || req["base_name"].is<const char*>()) {
-        if (mqtt.connected()) mqtt.publish(mqttTopic("status").c_str(), "offline", true);
-        mqtt.disconnect();  // reconnect with the new settings (and republish info)
-        mqttLastTry = 0;
-        mqttRetryMs = kMqttRetryMinMs;
+        mqttConfigure();  // reconnect with the new settings (and republish info)
     }
 
     if (radioChanged) {
-        applyRadioConfig();
-        listen();
+        if (txNow.active) {
+            radioConfigPending = true;  // retuning now would cut the packet off
+        } else {
+            applyRadioConfig();
+            listen();
+        }
         setStatus("радио: р%d %d дБм", cfg.mode, cfg.power);
     }
     if (wifiChanged) {
@@ -2558,8 +2903,14 @@ void apiSettingsPost() {
 
 void apiWifiScan() {
     if (!authorized()) return;
-    // Blocks ~2-3 s; only used from the setup page.
-    int n = WiFi.scanNetworks();
+    // ~2-3 s, so without stateLock; only used from the setup page.
+    int n;
+    wifiScanning = true;
+    {
+        Unlocked u;
+        n = WiFi.scanNetworks();
+    }
+    wifiScanning = false;
     if (n < 0) return sendError(503, "WiFi is busy connecting; try again in a few seconds");
     JsonDocument doc;
     JsonArray arr = doc.to<JsonArray>();
@@ -2584,7 +2935,7 @@ void apiScanPost() {
         return sendError(409, "scan already running");
     }
     scanState = ScanState::Queued;
-    server.send(202, "application/json", "{\"state\":\"queued\"}");
+    reply(202, "application/json", "{\"state\":\"queued\"}");
 }
 
 void apiScanGet() {
@@ -2616,7 +2967,7 @@ void apiReboot() {
     if (!authorized()) return;
     JsonDocument req;
     if (!readJsonBody(req)) return;
-    server.send(202, "application/json", "{\"state\":\"rebooting\"}");
+    reply(202, "application/json", "{\"state\":\"rebooting\"}");
     rebootRequested = true;
 }
 
@@ -2716,7 +3067,7 @@ void apiImport() {
         }
         savePagers();
     }
-    server.send(202, "application/json", "{\"state\":\"imported, rebooting\"}");
+    reply(202, "application/json", "{\"state\":\"imported, rebooting\"}");
     rebootRequested = true;
 }
 
@@ -2734,7 +3085,10 @@ constexpr size_t kUf2Block = pager::kUf2BlockSize;
 
 void servePagerFirmware() {
     size_t len = pagerUf2End - pagerUf2Start;
-    if (!len || len % kUf2Block) return sendError(404, "pager firmware was not embedded in this build");
+    if (!len || len % kUf2Block) {
+        sendError(404, "pager firmware was not embedded in this build");
+        return flushReply();
+    }
     server.sendHeader("Content-Disposition", "attachment; filename=\"meshpocket.uf2\"");
     server.send_P(200, "application/octet-stream", (PGM_P)pagerUf2Start, len);
 }
@@ -2742,30 +3096,61 @@ void servePagerFirmware() {
 // The pager firmware with this base's settings written into its settings
 // slot (pager_proto.h). POST with a JSON body, so a web page the user
 // happens to open cannot trigger it.
-void apiPagerRelease() {
-    if (!authorized()) return;  // the image holds the network key
+// Registers the pager and returns its settings text; empty with webReply
+// set on an error. Runs under stateLock.
+String preparePagerRelease() {
+    if (!authorized()) return "";  // the image holds the network key
     JsonDocument req;
-    if (!readJsonBody(req)) return;
+    if (!readJsonBody(req)) return "";
     size_t len = pagerUf2End - pagerUf2Start;
-    if (!len || len % kUf2Block) return sendError(404, "pager firmware was not embedded in this build");
+    if (!len || len % kUf2Block) {
+        sendError(404, "pager firmware was not embedded in this build");
+        return "";
+    }
     String name = req["name"] | "";
     name.trim();
     PagerInfo* existing = findPagerByName(name.c_str());
     if (!existing) {
-        if (const char* err = checkPagerName(name.c_str(), nullptr)) return sendError(400, err);
+        if (const char* err = checkPagerName(name.c_str(), nullptr)) {
+            sendError(400, err);
+            return "";
+        }
         existing = allocPager();
         existing->used = true;
         copyUtf8(existing->name, sizeof(existing->name), name.c_str());
     }
     existing->releasedFp = radioFingerprint();
+    String text = pagerConfigText(name.c_str());
     savePagers();
+    return text;
+}
+
+// The ~400 KB image streams without stateLock.
+void apiPagerRelease() {
+    webReply.code = 0;
+    String text;
+    {
+        Locked lk;
+        if (rebootRequested) {
+            reply(503, "application/json", "{\"error\":\"rebooting\"}");
+        } else {
+            text = preparePagerRelease();
+        }
+    }
+    if (webReply.code) return flushReply();
+    size_t len = pagerUf2End - pagerUf2Start;
 
     // Same blocks as the plain image; only the settings slot's are replaced.
     static uint8_t page[pager::kProvisionPage];
-    String text = pagerConfigText(name.c_str());
     long slot = pager::findProvisionSlot(pagerUf2Start, len);
-    if (slot < 0) return sendError(500, "embedded pager firmware has no settings slot");
-    if (!pager::makeProvisionPage(page, text.c_str(), text.length())) return sendError(500, "settings do not fit");
+    if (slot < 0) {
+        sendError(500, "embedded pager firmware has no settings slot");
+        return flushReply();
+    }
+    if (!pager::makeProvisionPage(page, text.c_str(), text.length())) {
+        sendError(500, "settings do not fit");
+        return flushReply();
+    }
 
     server.sendHeader("Content-Disposition", "attachment; filename=\"meshpocket-configured.uf2\"");
     server.setContentLength(len);
@@ -2842,7 +3227,12 @@ void setupHttp() {
     server.collectHeaders(headers, 2);
     server.on("/", HTTP_GET, [] {
         // On the setup AP there is nothing to send yet; go straight to setup.
-        if (net == Net::ApOnly) {
+        bool apOnly;
+        {
+            Locked lk;
+            apOnly = net == Net::ApOnly;
+        }
+        if (apOnly) {
             server.sendHeader("Location", "/setup");
             server.send(302);
             return;
@@ -2850,27 +3240,32 @@ void setupHttp() {
         server.send_P(200, "text/html; charset=utf-8", kWebPage);
     });
     server.on("/setup", HTTP_GET, [] { server.send_P(200, "text/html; charset=utf-8", kSetupPage); });
-    server.on("/api/send", HTTP_POST, apiSend);
-    server.on("/api/messages", HTTP_GET, apiMessages);
-    server.on("/api/pagers", HTTP_GET, apiPagers);
-    server.on("/api/pagers", HTTP_POST, apiPagersPost);
-    server.on("/api/status", HTTP_GET, apiStatus);
-    server.on("/api/settings", HTTP_GET, apiSettingsGet);
-    server.on("/api/settings", HTTP_POST, apiSettingsPost);
-    server.on("/api/wifi/scan", HTTP_GET, apiWifiScan);
-    server.on("/api/scan", HTTP_GET, apiScanGet);
-    server.on("/api/scan", HTTP_POST, apiScanPost);
-    server.on("/api/reboot", HTTP_POST, apiReboot);
-    server.on("/api/time", HTTP_POST, apiTime);
-    server.on("/api/rangetest", HTTP_GET, apiRangeTestGet);
-    server.on("/api/rangetest", HTTP_POST, apiRangeTestPost);
-    server.on("/api/export", HTTP_GET, apiExport);
-    server.on("/api/import", HTTP_POST, apiImport);
+    server.on("/api/send", HTTP_POST, locked(apiSend));
+    server.on("/api/messages", HTTP_GET, locked(apiMessages));
+    server.on("/api/pagers", HTTP_GET, locked(apiPagers));
+    server.on("/api/pagers", HTTP_POST, locked(apiPagersPost));
+    server.on("/api/status", HTTP_GET, locked(apiStatus));
+    server.on("/api/settings", HTTP_GET, locked(apiSettingsGet));
+    server.on("/api/settings", HTTP_POST, locked(apiSettingsPost));
+    server.on("/api/wifi/scan", HTTP_GET, locked(apiWifiScan));
+    server.on("/api/scan", HTTP_GET, locked(apiScanGet));
+    server.on("/api/scan", HTTP_POST, locked(apiScanPost));
+    server.on("/api/reboot", HTTP_POST, locked(apiReboot));
+    server.on("/api/time", HTTP_POST, locked(apiTime));
+    server.on("/api/rangetest", HTTP_GET, locked(apiRangeTestGet));
+    server.on("/api/rangetest", HTTP_POST, locked(apiRangeTestPost));
+    server.on("/api/export", HTTP_GET, locked(apiExport));
+    server.on("/api/import", HTTP_POST, locked(apiImport));
     server.on("/pager.uf2", HTTP_GET, servePagerFirmware);
     server.on("/api/pager/release", HTTP_POST, apiPagerRelease);
     server.onNotFound([] {
         // Captive portal: phones probe random URLs on the AP; send them to setup.
-        if (viaAp() && !server.uri().startsWith("/api/")) {
+        bool ap;
+        {
+            Locked lk;
+            ap = viaAp();
+        }
+        if (ap && !server.uri().startsWith("/api/")) {
             server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/setup");
             server.send(302);
             return;
@@ -2912,8 +3307,12 @@ void handleSerial() {
 
 }  // namespace
 
+void webTaskLoop(void*);
+
 void setup() {
     Serial.begin(115200);
+    stateLock = xSemaphoreCreateRecursiveMutex();
+    loopTaskHandle = xTaskGetCurrentTaskHandle();
     // The low 16 bits of getEfuseMac() are the Espressif OUI, the same on
     // every board; the last two MAC bytes differ.
     myId = (ESP.getEfuseMac() >> 32) & 0xFFFF;
@@ -2968,14 +3367,29 @@ void setup() {
         while (true) delay(1000);
     }
     radio.setDio1Action(onRadioIrq);
+    // Above loopTask (priority 1) on the same core, so it preempts loop().
+    if (xTaskCreatePinnedToCore(txDoneLoop, "txdone", 3072, nullptr, 5, &txDoneTask, ARDUINO_RUNNING_CORE) != pdPASS) {
+        setStatus("радио: нет задачи");
+        statusUntil = UINT32_MAX / 2 + millis();  // keep it on screen
+        draw();
+        while (true) delay(1000);
+    }
 
     splash("WiFi");
     applyTimezone();
     setupHttp();
-    mqtt.setBufferSize(8192);  // pager list ~100 bytes per pager; get/result up to 20 messages
+    mqtt.setBufferSize(kMqttBufferSize);
     mqtt.setSocketTimeout(2);
-    mqttNet.setTimeout(2000);
+    mqttNet.setTimeout(5);  // seconds in Arduino-ESP32 2.x: TCP connect and stalled writes
     mqtt.setCallback(onMqttMessage);
+    mqttOut = xQueueCreate(kMqttOutQueue, sizeof(MqttCmd*));
+    mqttIn = xQueueCreate(kMqttInQueue, sizeof(MqttIn*));
+    mqttConfigure();
+    // Core 0 with the WiFi stack; loop() and the radio stay on core 1.
+    if (xTaskCreatePinnedToCore(mqttTaskLoop, "mqtt", 8192, nullptr, 2, nullptr, 0) != pdPASS) {
+        Serial.println("MQTT task not started");
+        setStatus("MQTT: нет задачи");
+    }
     if (MDNS.begin(cfg.hostname.c_str())) MDNS.addService("http", "tcp", 80);
     if (cfg.wifiSsid.isEmpty()) {
         enterApMode();
@@ -2994,9 +3408,39 @@ void setup() {
                   cfg.power);
     draw();
     listen();
+    // Core 0 next to the WiFi stack and MQTT, at MQTT's priority: PubSubClient
+    // spins with yield() while it waits for a packet.
+    if (xTaskCreatePinnedToCore(webTaskLoop, "web", 10240, nullptr, 2, nullptr, 0) != pdPASS) {
+        setStatus("веб: нет задачи");
+        statusUntil = UINT32_MAX / 2 + millis();  // keep it on screen
+        draw();
+        while (true) delay(1000);
+    }
 }
 
+// The web server, and the captive-portal DNS on the setup AP.
+void webTaskLoop(void*) {
+    for (;;) {
+        server.handleClient();
+        if (apActive()) {
+            Locked lk;  // loop() starts and stops the DNS server with the AP
+            if (apActive()) dns.processNextRequest();
+        }
+        vTaskDelay(2);
+    }
+}
+
+void loopPass();
+
 void loop() {
+    {
+        Locked lk;
+        loopPass();
+    }
+    vTaskDelay(1);  // lets the web task take stateLock between passes
+}
+
+void loopPass() {
     netLoop();
 
     // OLED, checked once a second: the minute changed or the clock first
@@ -3031,30 +3475,29 @@ void loop() {
         struct timeval tv;
         gettimeofday(&tv, nullptr);
         time_t sec = tv.tv_sec;
-        while (gettimeofday(&tv, nullptr), tv.tv_sec == sec) delay(1);
+        {
+            Unlocked u;
+            while (gettimeofday(&tv, nullptr), tv.tv_sec == sec) delay(1);
+        }
         rtc.adjust(DateTime((uint32_t)tv.tv_sec));  // UTC; also clears the lost-power flag
         Serial.println("DS3231 set");
     }
 
-    server.handleClient();
     mqttLoop();
     handleSerial();
 
-    if (radioIrq) {
-        radioIrq = false;
-        handlePacket();
-        listen();
-    }
-    checkTimeout();
+    radioLoop();
+    if (radioFree()) checkTimeout();
 
-    if (pagersDirty && millis() - lastPagersSave >= kPagersSaveMs) savePagers();
-    if (pagersLiveDirty && mqtt.connected() && millis() - lastPagersPublish >= kPagersSaveMs) mqttPublishPagers();
+    if (pagersDirty && (pagersUrgent || millis() - lastPagersSave >= kPagersSaveMs)) savePagers();
+    if (pagersLiveDirty && mqttUp && millis() - lastPagersPublish >= kPagersSaveMs) mqttPublishPagers();
     if (messagesDirty && (messagesUrgent || millis() - lastMessagesSave >= kMessagesSaveMs)) saveMessages();
 
-    bool idle = !current && (int32_t)(millis() - holdUntil) >= 0;
+    // A function, not a snapshot: each step below may start a TX.
+    auto idle = [] { return radioFree() && !current && (int32_t)(millis() - holdUntil) >= 0; };
     // Before startNext(), so a time answer does not wait for the whole queue;
     // held while a pager ACK is due, or the base would be deaf to it.
-    if (idle && timeReply.pending && (int32_t)(millis() - timeReply.at) >= 0) {
+    if (idle() && timeReply.pending && (int32_t)(millis() - timeReply.at) >= 0) {
         Tx r = sendTime();
         if (r == Tx::Busy) {
             timeReply.at = millis() + busyBackoffMs();
@@ -3069,20 +3512,20 @@ void loop() {
             draw();
         }
     }
-    if (idle && (int32_t)(millis() - nextBeacon) >= 0) {
+    if (idle() && (int32_t)(millis() - nextBeacon) >= 0) {
         nextBeacon = millis() + kBeaconEveryMs;
         if (sendBeacon() == Tx::Busy) nextBeacon = millis() + busyBackoffMs();
     }
-    if (idle) rangeTestStep();
+    if (idle()) rangeTestStep();
     // A scan takes the radio off our frequency for ~35 s, so only when idle.
-    if (idle && !rangeTest.waiting && scanState == ScanState::Queued) runScan();
+    if (idle() && !rangeTest.waiting && scanState == ScanState::Queued) runScan();
     screenSaverLoop();
-    if (!rangeTest.waiting) startNext();  // a ping's answer is due: do not talk over it
+    if (radioFree() && !rangeTest.waiting) startNext();  // a ping's answer is due: do not talk over it
 
-    if (rebootRequested) {
+    if (rebootRequested && radioFree()) {  // a restart would cut a packet off
         if (pagersDirty) savePagers();
         if (messagesDirty) saveMessages();
-        delay(300);  // let the HTTP response go out
+        delay(300);  // let the web task send the HTTP response
         ESP.restart();
     }
 }
