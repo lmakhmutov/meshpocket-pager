@@ -220,10 +220,10 @@ const char kSetupPage[] PROGMEM = R"HTML(<!doctype html>
 <select id="mode" data-help="Скорость против дальности (SF). Быстрый: короткие пакеты, ближняя связь. Максимальный: примерно вдвое дальше среднего, но пакет до 10 с в эфире и приём на пейджере тратит в ~4 раза больше. Общий для всех: после смены перевыпусти пейджеры."></select>
 <select id="cr" data-help="Избыточность для исправления ошибок. 4/5: самые короткие пакеты, 4/8: самые помехоустойчивые и на ~60% длиннее. Общий для всех: после смены перевыпусти пейджеры."><option value="5">Кодирование 4/5 (быстрее)</option><option value="6">Кодирование 4/6</option><option value="7">Кодирование 4/7</option><option value="8">Кодирование 4/8 (надёжнее)</option></select>
 <select id="wake" data-help="Как часто пейджер просыпается послушать эфир. Реже (4 с): пейджер тратит меньше батареи, но сообщение идёт на несколько секунд дольше и занимает эфир дольше. Авто: 1 с на быстрых режимах, 1.5-2 с на дальних. Общий для всех: после смены перевыпусти пейджеры."><option value="0">Пробуждение пейджера: авто</option><option value="1000">Пробуждение раз в 1 с (быстрее доставка)</option><option value="2000">Пробуждение раз в 2 с</option><option value="4000">Пробуждение раз в 4 с (экономнее батарея)</option></select>
-<input id="power" data-help="Мощность передатчика базы в дБм (14 дБм = 25 мВт). Больше: дальше, но выше расход и помехи соседям. Потолок зависит от канала и региона." type="number" step="1" placeholder="Мощность базы, дБм">
+<input id="power" data-help="Мощность передатчика базы в дБм (14 дБм = 25 мВт). Больше: дальше, но выше расход и помехи соседям. Потолок зависит от канала и региона; правила считают мощность вместе с антенной, так что с антенной сильнее штатной ставь меньше." type="number" step="1" placeholder="Мощность базы, дБм">
 <input id="ppower" data-help="Мощность передатчика пейджеров (их подтверждений). Вшивается при выпуске; каждый дБм сверху расходует батарею пейджера: 22 дБм тратят на передачу примерно в 2.5 раза больше, чем 14. Потолок зависит от канала." type="number" step="1" placeholder="Мощность пейджеров, дБм">
 <div id="chinfo" class="note"></div>
-<div class="note">Регион задаёт список каналов и потолок мощности на каждом; скан идёт по каналам региона.
+<div class="note">Регион задаёт список каналов и потолок мощности на каждом; скан идёт по каналам региона, выбранного в списке (сохранять его до скана не нужно).
 "Без ограничений": любая частота 863-870 МГц и до 22 дБм, за законность отвечаешь сам. Частота и режим должны
 совпадать на всех базах и пейджерах, мощность у каждого устройства своя.</div>
 <div class="note">Режим: чем выше SF, тем дальше связь, но пакет дольше в эфире (на максимальном до 5-9 с на длинное
@@ -334,7 +334,7 @@ async function load(){
   $("mha").checked=s.ha_discovery;$("oledoff").value=String(s.oled_off_min);
   regionsData=s.regions;
   $("region").innerHTML=s.regions.map(r=>`<option value="${r.id}">${esc(r.name)}</option>`).join("");
-  $("region").value=s.region;fillChannels(s.freq);
+  $("region").value=s.region;fillChannels(s.freq);renderScan();
   $("power").value=s.power;$("ppower").value=s.pager_power;powerInfo();
   $("key").value=s.key;$("host").value=s.hostname;
   $("mode").innerHTML=s.modes.map((m,i)=>`<option value="${i}">Режим ${i}: ${m.name} (SF${m.sf})</option>`).join("");
@@ -464,23 +464,30 @@ function powerInfo(){
  if(c&&c.duty_pct&&c.duty_pct<10)t+=` Внимание: с длинной преамбулой пейджера на ${c.duty_pct}% помещается лишь несколько сообщений в час`+(+$("mode").value>=2?", на дальних режимах почти ни одного":"")+"."+(r.channels.some(x=>x.duty_pct>=10||!x.duty_pct)?" Для активной работы выбери канал с бо́льшим лимитом"+(r.channels.some(x=>x.freq==="869.525")?" (869.525 МГц, 10%)":"")+".":"");
  $("chinfo").textContent=t;
 }
-$("region").onchange=()=>fillChannels("");
+$("region").onchange=()=>{pickedFreq="";fillChannels("");renderScan()};
 $("chan").onchange=powerInfo;
 $("mode").addEventListener("change",powerInfo);
 
-let scanTimer=null;
+let scanTimer=null,lastScan=null;
+const regionName=id=>(regionsData.find(r=>r.id===id)||{name:id}).name;
+// A channel the scan found can be picked only if the region now selected has it.
+const pickable=f=>{const r=curRegion();return !r.channels.length||r.channels.some(c=>c.freq===f)};
+function renderScan(){
+ const s=lastScan;if(!s)return;
+ const other=s.region&&s.region!==$("region").value;
+ $("scanst").textContent=({idle:"",queued:"Ждём, пока база освободится...",running:`Сканирую ${s.progress+1} из ${s.total} (${regionName(s.region)})...`,done:`Готово (${regionName(s.region)}). Вверху самые тихие частоты (до 12).`}[s.state]||"")+
+  (other&&s.state!="idle"?` Сейчас выбран другой регион: каналы не из него выбрать нельзя, просканируй ещё раз.`:"");
+ if(!s.results||!s.results.length){$("scant").hidden=true;return}
+ $("scant").hidden=false;
+ // Quietest first: least LoRa activity, then lowest average noise.
+ const top=[...s.results].sort((a,b)=>a.lora_pct-b.lora_pct||a.rssi_avg-b.rssi_avg).slice(0,12);
+ $("scanr").innerHTML=top.map(x=>`<tr${x.freq===pickedFreq?' class="picked"':""}><td>${x.freq}</td>`+
+  `<td>${x.rssi_avg} dBm</td><td>${x.rssi_max} dBm</td><td>${x.lora_pct}%</td>`+
+  `<td>${pickable(x.freq)?`<button class="sec" type="button" data-freq="${x.freq}">${x.freq===pickedFreq?"выбрано":"выбрать"}</button>`:"не в регионе"}</td></tr>`).join("");
+}
 async function pollScan(){
  const s=await get("/api/scan");if(s.error)return;
- $("scanst").textContent={idle:"",queued:"Ждём, пока база освободится...",running:`Сканирую ${s.progress+1} из ${s.total}...`,done:"Готово. Вверху самые тихие частоты (до 12)."}[s.state]||"";
- if(s.results&&s.results.length){
-  $("scant").hidden=false;
-  // Quietest first: least LoRa activity, then lowest average noise.
-  const top=[...s.results].sort((a,b)=>a.lora_pct-b.lora_pct||a.rssi_avg-b.rssi_avg).slice(0,12);
-  $("scanr").innerHTML=top.map(x=>`<tr><td>${x.freq}</td>`+
-   `<td>${x.rssi_avg} dBm</td><td>${x.rssi_max} dBm</td><td>${x.lora_pct}%</td>`+
-   `<td><button class="sec" type="button" data-freq="${x.freq}">${x.freq===pickedFreq?"выбрано":"выбрать"}</button></td></tr>`).join("");
-  for(const tr of $("scanr").rows)if(tr.cells[0].textContent===pickedFreq)tr.className="picked";
- }
+ lastScan=s;renderScan();
  if(s.state=="queued"||s.state=="running")scanTimer=setTimeout(pollScan,1000);
 }
 // The chosen frequency goes into the field at the top of the section; it takes
@@ -489,15 +496,12 @@ let pickedFreq="";
 $("scanr").onclick=e=>{
  const b=e.target.closest("button[data-freq]");if(!b)return;
  const f=b.dataset.freq,r=curRegion();let field;
- if(r.channels.length){
-  if(!r.channels.some(c=>c.freq===f)){$("scanst").textContent=`${f} МГц нет в каналах выбранного региона. Скан шёл по сохранённому региону: сохрани регион и просканируй ещё раз.`;return}
-  field=$("chan");field.value=f;powerInfo();
- }else{field=$("freq");field.value=f}
- pickedFreq=f;
- for(const tr of $("scanr").rows){const sel=tr.cells[0].textContent===f;tr.className=sel?"picked":"";tr.querySelector("button").textContent=sel?"выбрано":"выбрать"}
+ if(r.channels.length){field=$("chan");field.value=f;powerInfo()}
+ else{field=$("freq");field.value=f}
+ pickedFreq=f;renderScan();
  $("scanst").textContent=`Выбрано ${f} МГц. Чтобы применить, нажми "Сохранить радио".`;
  field.scrollIntoView({block:"center",behavior:"smooth"});field.classList.add("flash");setTimeout(()=>field.classList.remove("flash"),1500);
 };
-$("scan").onclick=async()=>{const [r,j]=await post("/api/scan",{});if(!r.ok){$("scanst").textContent=j.error;return}clearTimeout(scanTimer);pollScan()};
+$("scan").onclick=async()=>{const [r,j]=await post("/api/scan",{region:$("region").value});if(!r.ok){$("scanst").textContent=j.error;return}clearTimeout(scanTimer);pollScan()};
 load();loadTime();loadFw();pollScan();setInterval(load,5000);setInterval(loadTime,5000);
 </script></body></html>)HTML";

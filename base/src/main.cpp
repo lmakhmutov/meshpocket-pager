@@ -83,6 +83,7 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <atomic>
+#include <vector>
 #include <esp_sntp.h>
 #include <sys/time.h>
 
@@ -112,7 +113,9 @@ constexpr int kMaxPagers = 32;
 // Pager registry and message log live in LittleFS so a power cut loses
 // neither names nor queued messages.
 constexpr const char* kPagersFile = "/pagers.json";
-constexpr const char* kMessagesFile = "/messages.json";
+constexpr const char* kOldMessagesFile = "/messages.json";  // the whole log in one file, read once to migrate
+constexpr const char* kMessagesDir = "/msg";               // one file per log slot, plus the seq counter
+constexpr const char* kMessagesSeqFile = "/msg/seq";
 // The scan covers the region's channels, or for the custom region the whole
 // band in 125 kHz steps on a grid that contains the default 869.525 MHz.
 constexpr uint32_t kScanStepKHz = 125;
@@ -159,6 +162,7 @@ struct {
     Sensor type = Sensor::None;
     uint8_t addr = 0;
     const char* bus = "";
+    TwoWire* wire = nullptr;
     float tempC = NAN, humidity = NAN, pressureHpa = NAN;  // humidity stays NAN on a BMP280
     uint32_t nextRead = kEnvFirstMs;
 } env;
@@ -182,7 +186,17 @@ int i2cFoundCount = 0;
 volatile bool rtcNeedsWrite = false;  // set when the clock is synced, written in loop()
 
 volatile bool radioIrq = false;
-TaskHandle_t txDoneTask = nullptr;  // woken by DIO1, see txDoneLoop()
+// Milliseconds since boot that do not wrap after 49 days like millis().
+uint64_t uptimeMs() { return esp_timer_get_time() / 1000; }
+TaskHandle_t radioTask = nullptr;  // woken by DIO1, see radioTaskLoop()
+// Every radio (SPI) call takes radioLock: loop(), the web task (settings) and
+// radioTaskLoop() all talk to the SX1262. Recursive, so helpers nest. Taken
+// after stateLock, never the other way round.
+SemaphoreHandle_t radioLock = nullptr;
+struct RadioLocked {
+    RadioLocked() { xSemaphoreTakeRecursive(radioLock, portMAX_DELAY); }
+    ~RadioLocked() { xSemaphoreGiveRecursive(radioLock); }
+};
 
 // loop() runs the radio logic, storage, display and sensors; the web server
 // has its own task (webTaskLoop). Both touch the message log, the pagers,
@@ -254,6 +268,7 @@ struct {
     int next = -1;    // pagers[] index, -1 = idle
     String prefix;    // non-empty: empty <prefix>pager/XXXX
     bool ha = false;  // remove the Home Assistant pager entities
+    std::vector<uint16_t> evicted;  // pagers removed mid-wipe, no longer in pagers[]
 } mqttWipe;
 bool mqttWipeSending = false;  // lets the wipe out after mqttConfigure() closed the old session
 
@@ -317,9 +332,10 @@ struct Outgoing {
     uint32_t created = 0;  // unix time, 0 if the clock was unknown
     uint32_t busySince = 0;  // when CAD first found the channel busy for this send
     char text[pager::kMaxTextUtf8 + 1] = {};  // UTF-8; on air at most kMaxPayload bytes
+    bool dirty = false;  // its slot file needs writing
 };
 // Flushed to flash from loop(): a new message at once, state changes at most
-// every kMessagesSaveMs (the whole log is rewritten each time).
+// every kMessagesSaveMs. Only the changed slots are written.
 bool messagesDirty = false;
 bool messagesUrgent = false;
 uint32_t lastMessagesSave = 0;
@@ -327,7 +343,8 @@ constexpr uint32_t kMessagesSaveMs = 5000;
 void mqttPublishMessage(const Outgoing& m);
 
 // A message changed state: save it and tell MQTT.
-void messageChanged(const Outgoing& m) {
+void messageChanged(Outgoing& m) {
+    m.dirty = true;
     messagesDirty = true;
     mqttPublishMessage(m);
 }
@@ -352,7 +369,7 @@ struct PagerInfo {
     // Since boot: messages addressed to it, ACKed ones, and radio tries spent.
     uint16_t msgs = 0, acked = 0, tries = 0;
     uint32_t lastSeen = 0;  // unix time of the last packet, 0 if unknown
-    uint32_t lastSeenMs = 0;
+    uint64_t lastSeenMs = 0;
     bool seen = false;  // heard since boot
 };
 PagerInfo pagers[kMaxPagers];
@@ -380,6 +397,7 @@ struct ScanResult {
 enum class ScanState { Idle, Queued, Running, Done };
 ScanState scanState = ScanState::Idle;
 int scanChannelNow = -1;
+String scanRegion;  // the region the last scan covered: the one picked on the page
 ScanResult scanResults[kScanMax];
 
 // Copies at most cap-1 bytes without splitting a UTF-8 character.
@@ -417,7 +435,7 @@ String serialLine;
 void IRAM_ATTR onRadioIrq() {
     radioIrq = true;
     BaseType_t woken = pdFALSE;
-    if (txDoneTask) vTaskNotifyGiveFromISR(txDoneTask, &woken);
+    if (radioTask) vTaskNotifyGiveFromISR(radioTask, &woken);
     portYIELD_FROM_ISR(woken);
 }
 
@@ -460,19 +478,34 @@ uint32_t nowUnix() {
 
 // Writes JSON to a temp file and renames it, so a power cut mid-write
 // leaves the previous file intact.
-// The doc is a copy of the state, so loop() writes without stateLock: a
-// flash write can take most of a second. Only loop() writes files (the web
-// task defers to it, see savePagers()).
-bool writeJsonFile(const char* path, JsonDocument& doc) {
+// Writes to a temp file and renames it, so a power cut mid-write leaves the
+// previous file intact.
+bool writeTextFile(const char* path, const String& text) {
+    String tmp = String(path) + ".tmp";
+    File f = LittleFS.open(tmp, "w");
+    if (!f) return false;
+    bool ok = f.print(text) == text.length();
+    f.close();
+    return ok && LittleFS.rename(tmp, path);
+}
+
+// Runs a flash write without stateLock when loop() holds it: a write can take
+// most of a second. The data is a copy by then. Only loop() writes files (the
+// web task defers to it, see savePagers()).
+template <typename F>
+void withoutStateLock(F write) {
     TaskHandle_t me = xTaskGetCurrentTaskHandle();
     bool onLoop = me == loopTaskHandle && xSemaphoreGetMutexHolder(stateLock) == me;
     if (onLoop) xSemaphoreGiveRecursive(stateLock);
-    String tmp = String(path) + ".tmp";
-    File f = LittleFS.open(tmp, "w");
-    bool ok = f && serializeJson(doc, f) > 0;
-    if (f) f.close();
-    ok = ok && LittleFS.rename(tmp, path);
+    write();
     if (onLoop) xSemaphoreTakeRecursive(stateLock, portMAX_DELAY);
+}
+
+bool writeJsonFile(const char* path, JsonDocument& doc) {
+    String text;
+    serializeJson(doc, text);
+    bool ok = false;
+    withoutStateLock([&] { ok = writeTextFile(path, text); });
     return ok;
 }
 
@@ -582,7 +615,7 @@ void notePager(uint16_t id, int16_t rssi, const char* name, uint16_t batteryMv) 
     }
     p->rssi = rssi;
     if (batteryMv) p->batteryMv = batteryMv;
-    p->lastSeenMs = millis();
+    p->lastSeenMs = uptimeMs();
     pagersLiveDirty = true;
     p->seen = true;
     if (uint32_t t = nowUnix()) p->lastSeen = t;
@@ -704,7 +737,7 @@ uint32_t radioFingerprint() {
     return fp ? fp : 1;  // 0 means "unknown" in the registry
 }
 
-pager::Modem modem() {
+pager::Modem cfgModem() {
     pager::Modem m;
     m.mode = cfg.mode;
     m.cr = cfg.cr;
@@ -712,10 +745,31 @@ pager::Modem modem() {
     return m;
 }
 
+// What the SX1262 runs with now. cfg can be ahead of it while a radio change
+// waits for a delivery to finish (radioConfigPending), so every airtime, slot
+// and duty-limit calculation uses this.
+struct {
+    pager::Modem modem;
+    uint32_t freqKHz = 0;
+    int power = 0;
+    String region;
+} radioNow;
+
+void takeRadioSettings() {
+    radioNow.modem = cfgModem();
+    radioNow.freqKHz = cfg.freqKHz;
+    radioNow.power = cfg.power;
+    radioNow.region = cfg.region;
+}
+
+pager::Modem modem() { return radioNow.modem; }
+
 void applyRadioConfig() {
     cipher.setKey(cfg.keySet ? cfg.key : pager::kDefaultKey);
+    takeRadioSettings();
+    RadioLocked rl;
     radio.standby();
-    pager::configureRadio(radio, cfg.freqKHz, modem(), cfg.power);
+    pager::configureRadio(radio, radioNow.freqKHz, modem(), radioNow.power);
 }
 
 void applyTimezone() {
@@ -1014,6 +1068,7 @@ void probeSensor() {
             if (!id) continue;
             env.addr = addr;
             env.bus = b.name;
+            env.wire = b.wire;
             // Forced mode: one measurement per read, so the chip does not
             // warm itself up between readings.
             if (id == 0x60 && bme.begin(addr, b.wire)) {
@@ -1062,6 +1117,24 @@ void probeRtc() {
     }
 }
 
+// The library's forced read waits for the BMP280 with no timeout, which would
+// hang loop() if the chip dropped off the bus.
+bool bmp280Measure() {
+    TwoWire& w = *env.wire;
+    w.beginTransmission(env.addr);
+    w.write(0xF4);  // ctrl_meas: temperature and pressure x1, forced mode
+    w.write(0x25);
+    if (w.endTransmission()) return false;
+    delay(8);  // one x1/x1 conversion is ~6.4 ms
+    for (uint32_t t0 = millis(); millis() - t0 < 100; delay(2)) {
+        w.beginTransmission(env.addr);
+        w.write(0xF3);  // status
+        if (w.endTransmission(false) || w.requestFrom(env.addr, (uint8_t)1) != 1) return false;
+        if (!(w.read() & 0x08)) return true;  // not measuring
+    }
+    return false;
+}
+
 bool readSensor() {
     if (env.type == Sensor::Bme280) {
         if (!bme.takeForcedMeasurement()) return false;
@@ -1069,7 +1142,7 @@ bool readSensor() {
         env.humidity = bme.readHumidity();
         env.pressureHpa = bme.readPressure() / 100.0f;
     } else if (env.type == Sensor::Bmp280) {
-        if (!bmp->takeForcedMeasurement()) return false;
+        if (!bmp280Measure()) return false;
         env.tempC = bmp->readTemperature();
         env.humidity = NAN;
         env.pressureHpa = bmp->readPressure() / 100.0f;
@@ -1081,11 +1154,19 @@ bool readSensor() {
 
 // ---- Radio ----
 
-void listen() { radio.startReceive(); }
+void listen() {
+    RadioLocked rl;
+    radio.startReceive();
+}
+
+uint32_t timeOnAirUs(size_t len) {
+    RadioLocked rl;
+    return radio.getTimeOnAir(len);
+}
 
 // The packet on air. startTransmit() returns at once, so the web server and
 // MQTT keep running during a 1-16 s send. While `active` and not `done`, only
-// txDoneLoop() may touch the radio; loop() takes it back in radioLoop().
+// radioTaskLoop() may touch the radio; loop() takes it back in radioLoop().
 struct {
     std::atomic<bool> active{false};
     std::atomic<bool> done{false};
@@ -1095,7 +1176,36 @@ struct {
     uint32_t startedAt = 0, timeoutMs = 0, doneAt = 0;
     uint32_t waitMs = 0;  // ACK/Pong window, counted from TX done
 } txNow;
-bool radioConfigPending = false;  // settings changed during a TX, applied after it
+bool radioConfigPending = false;  // settings changed mid-delivery, applied once idle
+
+// A packet as radioTaskLoop() read it from the SX1262.
+struct RxPacket {
+    uint8_t buf[256];  // a foreign LoRa packet can be up to 255 bytes
+    uint16_t len;
+    int16_t rssi;
+    float snr;
+};
+constexpr int kRxQueue = 8;
+QueueHandle_t rxQueue = nullptr;  // radioTaskLoop() -> loop()
+std::atomic<uint32_t> rxDropped{0};
+
+constexpr uint32_t kCadTimeoutMs = 500;  // CAD is ~2 symbols, under 100 ms even at SF12
+
+// One CAD, with a timeout: RadioLib's scanChannel() waits for DIO1 forever.
+// Call with radioLock held and the DIO1 interrupt detached.
+int16_t cadOnce() {
+    int16_t st = radio.startChannelScan();
+    if (st != RADIOLIB_ERR_NONE) return st;
+    for (uint32_t t0 = millis(); !digitalRead(kLoraDio1); delay(1)) {
+        if (millis() - t0 > kCadTimeoutMs) {
+            radio.standby();
+            return RADIOLIB_ERR_UNKNOWN;
+        }
+    }
+    return radio.getChannelScanResult();
+}
+
+void stampTime(pager::Packet& pkt);
 
 bool radioFree() { return !txNow.active; }
 
@@ -1107,7 +1217,7 @@ uint32_t airtimeBuckets[60];
 uint32_t airtimeMinute = 0;
 
 uint32_t airtimeUsedMs() {
-    uint32_t now = millis() / 60000;
+    uint32_t now = uptimeMs() / 60000;
     if (now - airtimeMinute >= 60) {
         memset(airtimeBuckets, 0, sizeof(airtimeBuckets));
     } else {
@@ -1121,8 +1231,8 @@ uint32_t airtimeUsedMs() {
 
 // 0 = no limit (custom region, or a channel without one).
 uint32_t airtimeLimitMs() {
-    const regions::Region* r = regions::find(cfg.region.c_str());
-    const regions::Channel* ch = r ? regions::channel(*r, cfg.freqKHz) : nullptr;
+    const regions::Region* r = regions::find(radioNow.region.c_str());
+    const regions::Channel* ch = r ? regions::channel(*r, radioNow.freqKHz) : nullptr;
     return ch && ch->dutyPct10 ? ch->dutyPct10 * 3600 : 0;  // 0.1 % of an hour = 3600 ms
 }
 
@@ -1141,25 +1251,32 @@ uint32_t packetAirtimeMs(size_t payloadLen) {
 enum class Tx { Sent, Busy, OverBudget, TooLong };
 
 // Checks the duty-cycle budget and listens before talking (CAD), then
-// starts the TX and returns. Sent means started: txDoneLoop() puts the radio
+// starts the TX and returns. Sent means started: radioTaskLoop() puts the radio
 // back in RX when DIO1 reports TX done.
 // NOTE: CAD blocks for ~2 symbols (10 ms at SF9, ~100 ms at SF12).
-Tx radioSend(const pager::Packet& pkt) {
+Tx radioSend(pager::Packet& pkt, bool stamp = false) {
     if (txNow.active) return Tx::Busy;
     uint32_t ms = packetAirtimeMs(pkt.len);
     uint32_t limit = airtimeLimitMs();
     if (limit && ms > limit) return Tx::TooLong;
     if (!airtimeAllows(ms)) return Tx::OverBudget;
-    // A packet that landed since the loop last looked would be overwritten by
-    // CAD and TX; let the loop read it first.
-    if (radioIrq) return Tx::Busy;
+    RadioLocked rl;
+    // A packet that landed but is not read yet would be overwritten by CAD
+    // and TX, and one not parsed yet (an ACK, another base's TIME) may make
+    // this TX needless; handle them first.
+    if (radioIrq || uxQueueMessagesWaiting(rxQueue)) return Tx::Busy;
     radio.clearDio1Action();
-    int16_t cad = radio.scanChannel();  // ~2 symbols: another base or pager on air?
-    if (cad == RADIOLIB_LORA_DETECTED) {
+    int16_t cad = cadOnce();  // ~2 symbols: another base or pager on air?
+    if (cad != RADIOLIB_CHANNEL_FREE) {
+        if (cad != RADIOLIB_LORA_DETECTED) {
+            Serial.printf("CAD failed: %d\n", cad);
+            setStatus("радио: CAD ошибка %d", cad);
+        }
         radio.setDio1Action(onRadioIrq);
         listen();
         return Tx::Busy;
     }
+    if (stamp) stampTime(pkt);
     uint8_t buf[pager::kMaxPacket];
     size_t n = cipher.seal(pkt, buf, sizeof(buf));
     txNow.type = pkt.type;
@@ -1177,12 +1294,11 @@ Tx radioSend(const pager::Packet& pkt) {
         listen();
         return Tx::Busy;
     }
-    // After startTransmit(), so txDoneLoop() never talks to the radio in the
-    // middle of it. It reads TX_DONE from the chip, so an edge that came
-    // earlier is not lost.
+    // radioTaskLoop() reads TX_DONE from the chip once it gets radioLock, so
+    // an edge that came before this is not lost.
     digitalWrite(kLed, HIGH);
     txNow.active = true;
-    xTaskNotifyGive(txDoneTask);
+    xTaskNotifyGive(radioTask);
     airtimeUsedMs();  // rolls the buckets forward to now
     airtimeBuckets[airtimeMinute % 60] += ms;
     return Tx::Sent;
@@ -1203,6 +1319,19 @@ int16_t utcOffsetMinutes(time_t now) {
     int v = atoi(z + 1);
     int mins = (v / 100) * 60 + v % 100;
     return z[0] == '-' ? -mins : mins;
+}
+
+// Writes the moment the packet will end, when the pager reads its clock.
+// radioSend() calls it after CAD, right before the TX starts.
+void stampTime(pager::Packet& pkt) {
+    size_t n = pager::kHeaderLen + pkt.len + pager::kMicLen;
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    uint64_t ms = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000 + timeOnAirUs(n) / 1000;
+    time_t sec = ms / 1000;
+    pager::put32(pkt.payload, sec);
+    pager::put16(pkt.payload + 4, (uint16_t)utcOffsetMinutes(sec));
+    pager::put16(pkt.payload + 6, ms % 1000);
 }
 
 // Broadcast, so a second pager that asked meanwhile gets it too.
@@ -1227,17 +1356,7 @@ Tx sendTime() {
         pkt.payload[pager::kTimePayloadLen] = pager::kBeaconHasTime | pager::kBeaconHasEnv;
         pkt.len = pager::kBeaconPayloadLen;
     }
-    size_t n = pager::kHeaderLen + pkt.len + pager::kMicLen;
-
-    // Stamp the moment the packet ends, when the pager reads its clock.
-    struct timeval tv;
-    gettimeofday(&tv, nullptr);
-    uint64_t ms = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000 + radio.getTimeOnAir(n) / 1000;
-    time_t sec = ms / 1000;
-    pager::put32(pkt.payload, sec);
-    pager::put16(pkt.payload + 4, (uint16_t)utcOffsetMinutes(sec));
-    pager::put16(pkt.payload + 6, ms % 1000);
-    Tx r = radioSend(pkt);
+    Tx r = radioSend(pkt, true);
     if (r != Tx::Sent) return r;
 
     setStatus("время > %04X", timeReply.dst);
@@ -1256,21 +1375,11 @@ Tx sendBeacon() {
     pkt.nonce = esp_random();
     pkt.len = pager::kBeaconPayloadLen;
     uint8_t flags = 0;
-    if (timeValid()) {
-        size_t n = pager::kHeaderLen + pkt.len + pager::kMicLen;
-        struct timeval tv;
-        gettimeofday(&tv, nullptr);
-        uint64_t ms = (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000 + radio.getTimeOnAir(n) / 1000;
-        time_t sec = ms / 1000;
-        pager::put32(pkt.payload, sec);
-        pager::put16(pkt.payload + 4, (uint16_t)utcOffsetMinutes(sec));
-        pager::put16(pkt.payload + 6, ms % 1000);
-        flags |= pager::kBeaconHasTime;
-    }
+    if (timeValid()) flags |= pager::kBeaconHasTime;
     if (putEnv(pkt.payload + pager::kTimePayloadLen + 1)) flags |= pager::kBeaconHasEnv;
     if (!flags) return Tx::Sent;  // nothing to tell
     pkt.payload[pager::kTimePayloadLen] = flags;
-    Tx r = radioSend(pkt);
+    Tx r = radioSend(pkt, flags & pager::kBeaconHasTime);
     if (r == Tx::Sent) {
         Serial.printf("beacon sent (time %d, env %d)\n", !!(flags & pager::kBeaconHasTime),
                       !!(flags & pager::kBeaconHasEnv));
@@ -1325,50 +1434,131 @@ void transmit(Outgoing& m) {
     draw();
 }
 
+String messageSlotPath(int slot) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%s/%02d", kMessagesDir, slot);
+    return buf;
+}
+
+void messageToJson(JsonObject o, const Outgoing& m) {
+    o["seq"] = m.seq;
+    o["dst"] = m.dst;
+    o["state"] = (int)m.state;
+    o["tries"] = m.tries;
+    o["ack_from"] = m.ackFrom;
+    o["rssi"] = m.rssi;
+    o["created"] = m.created;
+    o["text"] = m.text;
+}
+
+uint32_t messagesBackoffMs = 0;  // grows while saves keep failing (a full flash)
+uint16_t seqSaved = 0;
+bool seqSavedValid = false;
+
 void saveMessages() {
-    JsonDocument doc;
-    doc["last_seq"] = txSeq;
-    JsonArray arr = doc["messages"].to<JsonArray>();
-    for (auto& m : msgLog) {
-        if (m.state == State::Empty) continue;
-        JsonObject o = arr.add<JsonObject>();
-        o["seq"] = m.seq;
-        o["dst"] = m.dst;
-        o["state"] = (int)m.state;
-        o["tries"] = m.tries;
-        o["ack_from"] = m.ackFrom;
-        o["rssi"] = m.rssi;
-        o["created"] = m.created;
-        o["text"] = m.text;
+    struct Item {
+        int slot;
+        uint16_t seq;
+        String json;
+        bool ok;
+    };
+    std::vector<Item> items;
+    for (int i = 0; i < kLogSize; i++) {
+        Outgoing& m = msgLog[i];
+        if (!m.dirty) continue;
+        m.dirty = false;
+        JsonDocument doc;
+        messageToJson(doc.to<JsonObject>(), m);
+        items.push_back({i, m.seq, String(), false});
+        serializeJson(doc, items.back().json);
     }
+    String seq(txSeq);
     messagesDirty = messagesUrgent = false;  // before the write, as in savePagers()
     lastMessagesSave = millis();
-    if (!writeJsonFile(kMessagesFile, doc)) Serial.println("messages: save failed");
+    bool writeSeq = !seqSavedValid || seqSaved != txSeq;
+    uint16_t seqNow = txSeq;
+    bool seqOk = true;
+    withoutStateLock([&] {
+        // The counter first: one ahead of the slots is harmless, one behind
+        // would reuse a seq after a power cut.
+        if (writeSeq) seqOk = writeTextFile(kMessagesSeqFile, seq);
+        for (auto& it : items) {
+            feedLoopWDT();  // a migration writes all 64 slots in one go
+            it.ok = writeTextFile(messageSlotPath(it.slot).c_str(), it.json);
+        }
+    });
+    bool ok = seqOk;
+    for (auto& it : items) {
+        if (it.ok) continue;
+        ok = false;
+        Outgoing& m = msgLog[it.slot];
+        if (m.seq == it.seq) m.dirty = true;  // retried with the next save
+    }
+    if (writeSeq && seqOk) {
+        seqSaved = seqNow;
+        seqSavedValid = true;
+    }
+    if (!ok) {
+        messagesDirty = true;
+        messagesBackoffMs = messagesBackoffMs ? min<uint32_t>(messagesBackoffMs * 2, 5 * 60000) : 10000;
+        Serial.println("messages: save failed");
+    } else {
+        messagesBackoffMs = 0;
+    }
 }
 
 // Restores the log after a reboot. Messages that were queued or on air go
 // back to the queue and are sent again; numbering continues where it was.
+void messageFromJson(JsonObjectConst o) {
+    uint16_t seq = o["seq"] | 0;
+    if (!seq) return;
+    Outgoing& m = msgLog[seq % kLogSize];
+    m = Outgoing{};
+    m.seq = seq;
+    m.dst = o["dst"] | pager::kBroadcast;
+    int st = o["state"] | 0;
+    m.state = st >= (int)State::Queued && st <= (int)State::Failed ? (State)st : State::Failed;
+    if (m.state == State::Sending) m.state = State::Queued;
+    m.tries = m.state == State::Queued ? 0 : (int)(o["tries"] | 0);
+    m.ackFrom = o["ack_from"] | 0;
+    m.rssi = o["rssi"] | 0;
+    m.created = o["created"] | 0;
+    copyUtf8(m.text, sizeof(m.text), o["text"] | "");
+}
+
 bool loadMessages() {
-    JsonDocument doc;
-    if (!readJsonFile(kMessagesFile, doc)) return false;
-    txSeq = doc["last_seq"] | 0;
-    for (JsonObject o : doc["messages"].as<JsonArray>()) {
-        uint16_t seq = o["seq"] | 0;
-        if (!seq) continue;
-        Outgoing& m = msgLog[seq % kLogSize];
-        m = Outgoing{};
-        m.seq = seq;
-        m.dst = o["dst"] | pager::kBroadcast;
-        int st = o["state"] | 0;
-        m.state = st >= (int)State::Queued && st <= (int)State::Failed ? (State)st : State::Failed;
-        if (m.state == State::Sending) m.state = State::Queued;
-        m.tries = m.state == State::Queued ? 0 : (int)(o["tries"] | 0);
-        m.ackFrom = o["ack_from"] | 0;
-        m.rssi = o["rssi"] | 0;
-        m.created = o["created"] | 0;
-        copyUtf8(m.text, sizeof(m.text), o["text"] | "");
+    LittleFS.mkdir(kMessagesDir);
+    File f = LittleFS.open(kMessagesSeqFile, "r");
+    bool haveSeq = f;
+    if (f) {
+        txSeq = f.readString().toInt();
+        f.close();
+        seqSaved = txSeq;
+        seqSavedValid = true;
     }
-    return true;
+    JsonDocument doc;
+    if (!haveSeq && readJsonFile(kOldMessagesFile, doc)) {
+        // An older firmware's single file: move it into slot files. Once the
+        // counter file exists the slots are the newer copy.
+        txSeq = doc["last_seq"] | 0;
+        for (JsonObjectConst o : doc["messages"].as<JsonArrayConst>()) messageFromJson(o);
+        for (auto& m : msgLog) m.dirty = m.state != State::Empty;
+        messagesDirty = messagesUrgent = true;
+        return true;
+    }
+    if (LittleFS.exists(kOldMessagesFile)) LittleFS.remove(kOldMessagesFile);
+    bool any = false;
+    for (int i = 0; i < kLogSize; i++) {
+        JsonDocument one;
+        if (!readJsonFile(messageSlotPath(i).c_str(), one)) continue;
+        messageFromJson(one.as<JsonObjectConst>());
+        if (msgLog[i].state == State::Empty) continue;
+        // The counter file may be older than a slot, or gone.
+        uint16_t seq = msgLog[i].seq;
+        if ((!haveSeq && !any) || (int16_t)(seq - txSeq) > 0) txSeq = seq;
+        any = true;
+    }
+    return haveSeq || any;
 }
 
 // Returns the seq, or 0 when the queue is full.
@@ -1447,8 +1637,11 @@ struct {
 } rangeTest;
 uint16_t pingSeq = 0;
 
+void drainRx();
+
 void rangeTestStep() {
     if (!rangeTest.running) return;
+    drainRx();
     uint32_t now = millis();
     if (rangeTest.waiting && (int32_t)(now - rangeTest.deadline) >= 0) {
         rangeTest.waiting = false;  // no ACK: the result stays "not acked"
@@ -1571,7 +1764,14 @@ void mqttPublishPager(const PagerInfo& p) {
 void haRemovePager(uint16_t id);
 
 void mqttClearPager(uint16_t id) {
-    if (!mqttUp || !id) return;
+    if (!id) return;
+    if (mqttWipe.next >= 0 && (!mqttWipe.prefix.isEmpty() || mqttWipe.ha)) {
+        // A prefix change or an HA switch-off is being cleaned up: this pager's
+        // old topics or entities have to go too.
+        mqttWipe.evicted.push_back(id);  // sent by the mqttLoop() trickle
+        return;
+    }
+    if (!mqttUp) return;
     mqttSend(mqttTopic(pagerTopic(id).c_str()), "", true);
     if (cfg.haDiscovery) haRemovePager(id);
 }
@@ -1895,16 +2095,22 @@ void mqttLoop() {
     if (!mqttUp && !mqttCfgPending && mqttWipe.next > 0) mqttWipe.next = 0;
     mqttWipeSending = true;
     while (mqttWipe.next >= 0 && (mqttUp || mqttCfgPending) && uxQueueMessagesWaiting(mqttOut) < kMqttTrickleBelow) {
-        if (mqttWipe.next >= kMaxPagers) {
+        uint16_t id = 0;
+        if (!mqttWipe.evicted.empty()) {
+            id = mqttWipe.evicted.back();
+            mqttWipe.evicted.pop_back();
+        } else if (mqttWipe.next >= kMaxPagers) {
             mqttWipe.next = -1;
             mqttWipe.prefix = "";
             mqttWipe.ha = false;
             break;
+        } else {
+            const PagerInfo& p = pagers[mqttWipe.next++];
+            if (!p.used || !p.id) continue;
+            id = p.id;
         }
-        const PagerInfo& p = pagers[mqttWipe.next++];
-        if (!p.used || !p.id) continue;
-        if (!mqttWipe.prefix.isEmpty()) mqttSend(mqttWipe.prefix + pagerTopic(p.id), "", true);
-        if (mqttWipe.ha) haRemovePager(p.id);
+        if (!mqttWipe.prefix.isEmpty()) mqttSend(mqttWipe.prefix + pagerTopic(id), "", true);
+        if (mqttWipe.ha) haRemovePager(id);
     }
     mqttWipeSending = false;
     if (mqttWipe.next < 0 && mqttCfgPending && xQueueSend(mqttOut, &mqttCfgPending, 0) == pdTRUE) {
@@ -1952,15 +2158,10 @@ void mqttLoop() {
     }
 }
 
-void handlePacket() {
-    uint8_t buf[256];  // a foreign LoRa packet can be up to 255 bytes
-    size_t n = radio.getPacketLength();
-    if (n > sizeof(buf)) n = sizeof(buf);
-    if (radio.readData(buf, n) != RADIOLIB_ERR_NONE) return;
-
+void handlePacket(const RxPacket& rx) {
     pager::Packet pkt;
-    if (!cipher.open(buf, n, pkt)) return;
-    int16_t rssi = radio.getRSSI();
+    if (!cipher.open(rx.buf, rx.len, pkt)) return;
+    int16_t rssi = rx.rssi;
 
     uint16_t battery = pkt.len >= pager::kBatteryLen ? pager::get16(pkt.payload) : 0;
     if (pkt.type == pager::Type::Beacon) return;  // another base's
@@ -1997,7 +2198,7 @@ void handlePacket() {
         RangePing& r = rangeTest.results[rangeTest.sent - 1];
         r.acked = true;
         r.rssi = rssi;
-        r.snr = radio.getSNR();
+        r.snr = rx.snr;
         if (pkt.len >= pager::kAckPayloadLen) {
             r.pagerRssi = (int8_t)pkt.payload[2];
             r.pagerSnr4 = (int8_t)pkt.payload[3];
@@ -2050,14 +2251,18 @@ void handlePacket() {
             return;
     }
     Serial.printf("%s: %s seq %u rssi %d snr %.1f\n", who, stateName(m ? m->state : State::Empty), pkt.seq,
-                  rssi, radio.getSNR());
+                  rssi, rx.snr);
     draw();
 }
 
-// Ends a TX the moment DIO1 reports it done: a pager answers within ~10-15 ms
-// with a short preamble, and loop() may be waiting for stateLock or busy with
-// a pass. Runs above loop() on its core, so it preempts it.
-void txDoneLoop(void*) {
+// Takes what DIO1 announced off the SX1262 and puts it back in RX at once,
+// whatever loop() is doing: a pager answers within ~10-15 ms of our TX with a
+// short preamble, and the chip holds one received packet, which the next one
+// overwrites. Runs above loop() on its core, so it preempts it.
+// NOTE: when this task waits for radioLock, loop() inherits priority 5 until
+// it gives every mutex up, stateLock included, i.e. until the end of its pass.
+// Wake-ups then wait for the next tick (~1 ms); fine at these packet lengths.
+void radioTaskLoop(void*) {
     for (;;) {
         uint32_t wait = portMAX_DELAY;
         if (txNow.active && !txNow.done) {
@@ -2065,28 +2270,59 @@ void txDoneLoop(void*) {
             wait = spent >= txNow.timeoutMs ? 0 : pdMS_TO_TICKS(txNow.timeoutMs - spent);
         }
         ulTaskNotifyTake(pdTRUE, wait);
-        if (!txNow.active || txNow.done) continue;
-        bool sent = radio.getIrqFlags() & RADIOLIB_SX126X_IRQ_TX_DONE;
-        bool late = millis() - txNow.startedAt >= txNow.timeoutMs;
-        // An edge without TX_DONE is left over from RX or CAD, or it is the
-        // "TX started" notification from radioSend().
-        if (!sent && !late) continue;
-        radio.finishTransmit();
-        radioIrq = false;  // before RX, so the next edge is a real packet
-        listen();
-        digitalWrite(kLed, LOW);
-        txNow.timedOut = !sent;
-        txNow.doneAt = millis();
-        txNow.done = true;
+        RadioLocked rl;
+        if (txNow.active && !txNow.done) {
+            bool sent = radio.getIrqFlags() & RADIOLIB_SX126X_IRQ_TX_DONE;
+            bool late = millis() - txNow.startedAt >= txNow.timeoutMs;
+            // An edge without TX_DONE is left over from RX or CAD, or it is
+            // the "TX started" notification from radioSend().
+            if (!sent && !late) continue;
+            radio.finishTransmit();
+            radioIrq = false;  // before RX, so the next edge is a real packet
+            listen();
+            digitalWrite(kLed, LOW);
+            txNow.timedOut = !sent;
+            txNow.doneAt = millis();
+            txNow.done = true;
+            continue;
+        }
+        // Cleared before the flags are read: an edge after this is a new packet.
+        radioIrq = false;
+        uint32_t f = radio.getIrqFlags();
+        if (!(f & (RADIOLIB_SX126X_IRQ_RX_DONE | RADIOLIB_SX126X_IRQ_CRC_ERR | RADIOLIB_SX126X_IRQ_HEADER_ERR))) {
+            continue;  // CAD or a stale edge; whoever started that restores RX
+        }
+        RxPacket rx;
+        size_t n = radio.getPacketLength();
+        if (n > sizeof(rx.buf)) n = sizeof(rx.buf);
+        int16_t st = radio.readData(rx.buf, n);
+        rx.len = n;
+        rx.rssi = radio.getRSSI();
+        rx.snr = radio.getSNR();
+        // The receiver stays in continuous RX and readData() only clears the
+        // IRQ; restarting it could cut off the next packet's preamble.
+        if (st != RADIOLIB_ERR_NONE && st != RADIOLIB_ERR_CRC_MISMATCH) listen();
+        if (st == RADIOLIB_ERR_NONE && xQueueSend(rxQueue, &rx, 0) != pdTRUE) rxDropped++;
     }
 }
 
-// Called from loop(): after TX done, starts the ACK/Pong window from the real
-// end of the packet and hands the radio back to loop().
-// NOTE: a received packet waits in the SX1262 until loop() gets here, and a
-// second one overwrites it. A radio task that reads packets as they land
-// would fix that.
+// Parses what radioTaskLoop() received. Also called right before each
+// deadline check, so an answer that came in time counts.
+void drainRx() {
+    RxPacket rx;
+    while (xQueueReceive(rxQueue, &rx, 0) == pdTRUE) handlePacket(rx);
+    static uint32_t droppedSeen = 0;
+    uint32_t dropped = rxDropped;
+    if (dropped != droppedSeen) {
+        Serial.printf("rx queue full, %u packets dropped so far\n", dropped);
+        droppedSeen = dropped;
+    }
+}
+
+// Called from loop(): handles received packets, and after TX done starts the
+// ACK/Pong window from the real end of the packet and hands the radio back.
 void radioLoop() {
+    drainRx();
     if (txNow.active) {
         if (!txNow.done) return;
         txNow.active = false;
@@ -2097,20 +2333,17 @@ void radioLoop() {
         } else if (txNow.type == pager::Type::Ping && rangeTest.waiting && rangeTest.seq == txNow.seq) {
             rangeTest.deadline = until;
         }
-        if (radioConfigPending) {
-            radioConfigPending = false;
-            applyRadioConfig();
-            listen();
-        }
-    }
-    if (radioIrq) {
-        radioIrq = false;
-        handlePacket();
-        listen();
     }
 }
 
+// Nothing on air and nothing expected back: safe to retune.
+bool radioQuiet() {
+    return radioFree() && !current && !rangeTest.waiting && !timeReply.pending &&
+           (int32_t)(millis() - holdUntil) >= 0;
+}
+
 void checkTimeout() {
+    drainRx();
     if (!current || (int32_t)(millis() - current->deadline) < 0) return;
     if (current->tries < kMaxTries || current->state == State::Queued) {
         transmit(*current);
@@ -2130,8 +2363,12 @@ void checkTimeout() {
 // half a minute but keeps the web server answering.
 void runScan() {
     scanState = ScanState::Running;
+    {
+        RadioLocked rl;
+        radio.clearDio1Action();  // CAD edges would only wake radioTaskLoop()
+    }
     // Channels to scan: the region's plan, or the whole band.
-    const regions::Region* reg = regions::find(cfg.region.c_str());
+    const regions::Region* reg = regions::find(scanRegion.c_str());
     scanCount = 0;
     if (reg && reg->count) {
         for (int i = 0; i < reg->count; i++) scanFreqs[scanCount++] = reg->channels[i].khz;
@@ -2152,6 +2389,7 @@ void runScan() {
         ScanResult r{};
         {
             Unlocked u;
+            RadioLocked rl;
             radio.standby();
             radio.setFrequency(pager::freqMHz(khz));
             radio.startReceive();
@@ -2159,6 +2397,7 @@ void runScan() {
             int samples = 0;
             uint32_t t0 = millis();
             while (millis() - t0 < kScanRssiMs) {
+                feedLoopWDT();
                 float v = radio.getRSSI(false);
                 sum += v;
                 samples++;
@@ -2169,7 +2408,8 @@ void runScan() {
 
             t0 = millis();
             while (millis() - t0 < kScanCadMs) {
-                int16_t st = radio.scanChannel();
+                feedLoopWDT();
+                int16_t st = cadOnce();
                 r.cadTries++;
                 if (st == RADIOLIB_LORA_DETECTED) r.cadHits++;
             }
@@ -2178,9 +2418,11 @@ void runScan() {
     }
     scanChannelNow = -1;
     scanState = ScanState::Done;
+    RadioLocked rl;
     radio.standby();
-    pager::configureRadio(radio, cfg.freqKHz, modem(), cfg.power);
+    pager::configureRadio(radio, radioNow.freqKHz, modem(), radioNow.power);
     radioIrq = false;
+    radio.setDio1Action(onRadioIrq);
     setStatus("скан готов");
     draw();
     listen();
@@ -2347,7 +2589,7 @@ void pagerJson(JsonObject o, const PagerInfo& p, bool live) {
         o["rssi"] = p.rssi;
         // Only for live answers: in a retained MQTT payload it would be stale
         // the moment it is stored. last_seen (unix) carries the same there.
-        if (live) o["seen_s_ago"] = (millis() - p.lastSeenMs) / 1000;
+        if (live) o["seen_s_ago"] = (uint32_t)((uptimeMs() - p.lastSeenMs) / 1000);
     }
     if (p.lastSeen) o["last_seen"] = p.lastSeen;
     if (p.batteryMv) o["battery_mv"] = p.batteryMv;
@@ -2873,8 +3115,10 @@ int applySettings(JsonObjectConst req, const char*& err) {
     }
 
     if (radioChanged) {
-        if (txNow.active) {
-            radioConfigPending = true;  // retuning now would cut the packet off
+        if (!radioQuiet()) {
+            // Retuning now would cut a packet off, lose an ACK still due, or
+            // send a TIME answer the asking pager cannot hear.
+            radioConfigPending = true;
         } else {
             applyRadioConfig();
             listen();
@@ -2929,11 +3173,21 @@ void apiWifiScan() {
     sendJson(200, doc);
 }
 
+// Body {"region": id}, optional: the region picked on the page, which may not
+// be saved yet. Default: the saved one.
 void apiScanPost() {
     if (!authorized()) return;
     if (scanState == ScanState::Queued || scanState == ScanState::Running) {
         return sendError(409, "scan already running");
     }
+    String region = cfg.region;
+    if (!server.arg("plain").isEmpty()) {
+        JsonDocument req;
+        if (!readJsonBody(req)) return;
+        if (req["region"].is<const char*>()) region = req["region"].as<const char*>();
+    }
+    if (!regions::find(region.c_str())) return sendError(400, "unknown region");
+    scanRegion = region;
     scanState = ScanState::Queued;
     reply(202, "application/json", "{\"state\":\"queued\"}");
 }
@@ -2945,6 +3199,7 @@ void apiScanGet() {
     doc["state"] = names[(int)scanState];
     doc["progress"] = scanChannelNow < 0 ? 0 : scanChannelNow;
     doc["total"] = scanCount;
+    doc["region"] = scanRegion;
     if (scanState == ScanState::Done || scanState == ScanState::Running) {
         JsonArray arr = doc["results"].to<JsonArray>();
         int last = scanState == ScanState::Done ? scanCount : scanChannelNow;
@@ -3312,6 +3567,12 @@ void webTaskLoop(void*);
 void setup() {
     Serial.begin(115200);
     stateLock = xSemaphoreCreateRecursiveMutex();
+    radioLock = xSemaphoreCreateRecursiveMutex();
+    rxQueue = xQueueCreate(kRxQueue, sizeof(RxPacket));
+    if (!stateLock || !radioLock || !rxQueue) {
+        Serial.println("out of memory at boot");
+        while (true) delay(1000);
+    }
     loopTaskHandle = xTaskGetCurrentTaskHandle();
     // The low 16 bits of getEfuseMac() are the Espressif OUI, the same on
     // every board; the last two MAC bytes differ.
@@ -3354,6 +3615,7 @@ void setup() {
 
     splash("радио");
     loraSpi.begin(kLoraSck, kLoraMiso, kLoraMosi, kLoraNss);
+    takeRadioSettings();
     int16_t st = radio.begin(pager::freqMHz(cfg.freqKHz), pager::kBandwidthKHz,
                              pager::modeSF(cfg.mode), cfg.cr, pager::kSyncWord,
                              cfg.power, pager::preambleSymbols(modem()),
@@ -3368,7 +3630,7 @@ void setup() {
     }
     radio.setDio1Action(onRadioIrq);
     // Above loopTask (priority 1) on the same core, so it preempts loop().
-    if (xTaskCreatePinnedToCore(txDoneLoop, "txdone", 3072, nullptr, 5, &txDoneTask, ARDUINO_RUNNING_CORE) != pdPASS) {
+    if (xTaskCreatePinnedToCore(radioTaskLoop, "radio", 4096, nullptr, 5, &radioTask, ARDUINO_RUNNING_CORE) != pdPASS) {
         setStatus("радио: нет задачи");
         statusUntil = UINT32_MAX / 2 + millis();  // keep it on screen
         draw();
@@ -3416,6 +3678,9 @@ void setup() {
         draw();
         while (true) delay(1000);
     }
+    // A hang in loop() (a stuck bus, a radio that never answers) restarts the
+    // base after the task watchdog's 5 s instead of leaving it dead.
+    enableLoopWDT();
 }
 
 // The web server, and the captive-portal DNS on the setup AP.
@@ -3488,11 +3753,20 @@ void loopPass() {
 
     radioLoop();
     if (radioFree()) checkTimeout();
+    if (radioConfigPending && radioQuiet()) {
+        radioConfigPending = false;
+        applyRadioConfig();
+        listen();
+    }
 
     if (pagersDirty && (pagersUrgent || millis() - lastPagersSave >= kPagersSaveMs)) savePagers();
     if (pagersLiveDirty && mqttUp && millis() - lastPagersPublish >= kPagersSaveMs) mqttPublishPagers();
-    if (messagesDirty && (messagesUrgent || millis() - lastMessagesSave >= kMessagesSaveMs)) saveMessages();
+    if (messagesDirty && ((messagesUrgent && !messagesBackoffMs) ||
+                          millis() - lastMessagesSave >= kMessagesSaveMs + messagesBackoffMs)) {
+        saveMessages();
+    }
 
+    drainRx();  // an answer that came during the saves above, before deciding to send
     // A function, not a snapshot: each step below may start a TX.
     auto idle = [] { return radioFree() && !current && (int32_t)(millis() - holdUntil) >= 0; };
     // Before startNext(), so a time answer does not wait for the whole queue;
@@ -3520,7 +3794,9 @@ void loopPass() {
     // A scan takes the radio off our frequency for ~35 s, so only when idle.
     if (idle() && !rangeTest.waiting && scanState == ScanState::Queued) runScan();
     screenSaverLoop();
-    if (radioFree() && !rangeTest.waiting) startNext();  // a ping's answer is due: do not talk over it
+    // Not while a ping's answer is due, nor before a TIME answer, which must
+    // go out in its slot rather than after a whole delivery.
+    if (radioFree() && !rangeTest.waiting && !timeReply.pending) startNext();
 
     if (rebootRequested && radioFree()) {  // a restart would cut a packet off
         if (pagersDirty) savePagers();

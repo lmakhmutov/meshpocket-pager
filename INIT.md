@@ -21,7 +21,7 @@ Short orientation for a new working session on this project.
 | `base/src/web_page.h` | Web pages `/` and `/setup` |
 | `base/src/regions.h` | Regional channel plans: channels, power ceiling and duty limit per channel |
 | `tests/` | Host tests (PlatformIO native): protocol, codec, settings parser, regions |
-| `docs/measurement.md` | Plan for the first power and range measurement on hardware |
+| `docs/measurement.md` | Plan for a delivery and range check on hardware (no current measurement: the pagers are factory units) |
 | `docs/i2c-wiring.svg` | Wiring of all I2C devices (BME280/BMP280, DS3231) to the base |
 | `out/` | Built images, not in git |
 
