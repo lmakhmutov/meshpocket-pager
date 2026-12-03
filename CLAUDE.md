@@ -16,7 +16,7 @@ LoRa pager system: MeshPocket pagers (`meshpocket/`), Wireless Stick V3 bases (`
 ## After a code change
 
 1. Build `meshpocket/`, then `base/` on the builder; run `cd tests && pio test` if the protocol, the codec, `config_text.cpp` or `regions.h` changed.
-2. Copy the images into `out/` (`meshpocket.uf2`, `meshpocket-dfu.zip`, `base-merged.bin`).
+2. Copy the images into `out/` (`meshpocket.uf2`, `meshpocket-dfu.zip`, `base-merged.bin`) along with the pager's `firmware.elf` as `meshpocket.elf` and a copy `out/elf/meshpocket-<stamp>.elf`. `meshpocket/scripts/build_stamp.py` gives every build a UTC stamp (it is a string in the ELF). After a hang or a fault the diagnostics screen shows the PC and the stamp; only the ELF with that stamp turns the PC into a function and line (copy it to the builder and run `arm-none-eabi-addr2line -f -e <elf> <PC>` with the PlatformIO toolchain there).
 3. Check new and changed comments and docs, then get an independent review of the diff and fix what holds up.
 4. Update `README.md` (Russian, for the user) and `INIT.md`/`AGENT.md` when behaviour, files or rules change.
 5. Report to the owner in Russian: what changed, the power cost on the pager, and whether a reflash of the bases and a re-release of the pagers is needed.
@@ -41,4 +41,5 @@ Host tests live in `tests/` (env `native`, built with `-DPAGER_PROTO_NATIVE`). O
 - Pager settings travel inside the pager image: a 4 KB slot (`kSettingsSlot` in `meshpocket/src/config.cpp`) that the base overwrites on release. The UF2 bootloader drops blocks outside its app area and then never finishes the copy, so nothing may be written outside the firmware's own address range.
 - Range-test pings have their own seq counter and are answered with Pong, not Ack, so a late answer can never mark a message delivered. Keep new request types apart the same way.
 - The base's OLED is 64x32 (0.49"), with the top 5 rows under a sticker.
+- The pager links with `meshpocket/linker/meshpocket.ld`, the core's script plus a 64-byte NOINIT region at the start of RAM. The reset record in `main.cpp` lives there because the core's startup copies `.data` up to `__bss_start__` and clears `.bss`, so any other placement is wiped at boot.
 - Screen and web text is Russian; code, comments and logs are English.

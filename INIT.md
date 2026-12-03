@@ -17,6 +17,7 @@ Short orientation for a new working session on this project.
 | `meshpocket/src/config.*` | Pager settings storage in internal flash and the baked-in UF2 settings page |
 | `meshpocket/scripts/`, `base/scripts/` | Build steps: pager UF2, embedding it in the base, merged base image |
 | `meshpocket/variants/`, `meshpocket/boards/` | MeshPocket board definition for the Adafruit nRF52 core |
+| `meshpocket/linker/` | Pager linker script: the core's plus a NOINIT region for the reset record |
 | `base/src/main.cpp` | Base: WiFi/AP, HTTP API, MQTT and Home Assistant, LoRa TX with retries, airtime budget, beacons, pager registry and release, sensors, RTC, OLED |
 | `base/src/web_page.h` | Web pages `/` and `/setup` |
 | `base/src/regions.h` | Regional channel plans: channels, power ceiling and duty limit per channel |

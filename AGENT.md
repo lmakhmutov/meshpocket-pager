@@ -6,7 +6,7 @@ Rules for anyone (person or agent) changing the code here.
 
 - Never build on the workstation and never install toolchains there. All builds run on the builder in its PlatformIO directory; access, paths and the exact commands are in `.claude/memory/builder.md`.
 - Sync the tree to the builder without `.pio`, `.claude`, `out`, `.git` and `base/embed`, run `pio run` in `meshpocket/` first and then in `base/`, and stop if either fails.
-- The builds make the flash images themselves: the pager build writes `firmware.uf2`, the base build embeds it (served at `/pager.uf2`) and writes `firmware-merged.bin`. Copy `firmware.uf2`, `firmware.zip` and `firmware-merged.bin` into `out/` as `meshpocket.uf2`, `meshpocket-dfu.zip`, `base-merged.bin`.
+- The builds make the flash images themselves: the pager build writes `firmware.uf2`, the base build embeds it (served at `/pager.uf2`) and writes `firmware-merged.bin`. Copy `firmware.uf2`, `firmware.zip` and `firmware-merged.bin` into `out/` as `meshpocket.uf2`, `meshpocket-dfu.zip`, `base-merged.bin`, and the pager's `firmware.elf` as `meshpocket.elf`, with a copy `out/elf/meshpocket-<stamp>.elf` named after the build stamp the diagnostics screen shows (needed to look up the PC that the diagnostics screen shows after a hang or a fault).
 - Library and platform versions are pinned in each `platformio.ini`. Pin new ones to a release that is at least a couple of weeks old.
 
 ## Changing things

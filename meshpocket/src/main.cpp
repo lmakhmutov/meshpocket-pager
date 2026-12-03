@@ -8,6 +8,8 @@
 //
 // Settings (name, frequency, mode, power, key) are baked into the UF2 by the
 // base (pager_proto.h, kProvisionAddr) and applied at the first boot.
+//
+// On a nearly empty battery it shows a notice and switches off (powerOff()).
 
 #include <Adafruit_TinyUSB.h>
 #include <Arduino.h>
@@ -72,6 +74,20 @@ constexpr uint32_t kBlinkOnMs = 20;
 constexpr uint32_t kRxWatchdogMs = 5 * 60 * 1000;
 // Upper bound on any sleep, under the 180 s watchdog.
 constexpr uint32_t kIdleWakeMs = 150000;
+// Retry interval while the radio does not start, doubling up to the cap: a
+// dead chip spends seconds in BUSY timeouts on every try.
+constexpr uint32_t kRadioRetryMinMs = 60000;
+constexpr uint32_t kRadioRetryMaxMs = 3600 * 1000UL;
+// Below this, in two readings in a row and without USB, the pager switches
+// off with a notice instead of letting a sagging battery cut an e-ink refresh
+// in half (which leaves the screen white).
+// NOTE: taken from Li-ion discharge curves; the MeshPocket's own cut-off
+// voltage is unknown. Raise it if pagers die mid-refresh above it.
+constexpr uint32_t kShutdownMv = 3200;
+// A switched-off cell recovers a little at rest; booting needs this much so
+// that a reset does not start a pager that switches off again minutes later.
+constexpr uint32_t kBootMinMv = kShutdownMv + 100;
+constexpr uint32_t kBatteryCheckMs = 5 * 60000UL;
 constexpr uint32_t kTimeRetryMinMs = 10 * 60 * 1000;     // first retry when nobody answers
 constexpr uint32_t kTimeRetryMaxMs = 6 * 3600 * 1000UL;  // backoff cap
 // Base beacons carry the time every 30 min; TIMEREQ is the fallback when no
@@ -93,7 +109,86 @@ volatile uint8_t pendingHold = 0;
 volatile uint8_t pendingDiag = 0;
 
 uint16_t myId;
-uint32_t resetReason = 0;  // NRF_POWER->RESETREAS at boot, for the diagnostics screen
+uint32_t resetReason = 0;  // RESETREAS at boot (the core reads and clears it), for the diagnostics screen
+
+// What the pager was doing, kept in RAM that a watchdog, pin or soft reset
+// leaves alone (a power loss does not), so after a reset the diagnostics
+// screen shows how long the previous run lasted and where it stopped.
+enum class Stage : uint32_t { Boot, Sleep, Loop, Packet, Send, Listen, Draw, Button, RadioSetup };
+
+const char* stageText(Stage s) {
+    static const char* names[] = {"старт", "сон",   "цикл",   "пакет", "передача",
+                                  "приём", "экран", "кнопка", "радио"};
+    uint32_t i = (uint32_t)s;
+    return i < sizeof(names) / sizeof(names[0]) ? names[i] : "?";
+}
+
+// Why the previous run ended, when the firmware itself caught it.
+enum class Cause : uint32_t { None, Watchdog, Fault };
+
+// LOCKUP is a fault inside the fault handler, which cannot record it.
+constexpr uint32_t kCrashResetMask = POWER_RESETREAS_DOG_Msk | POWER_RESETREAS_LOCKUP_Msk;
+
+// No default member initializers: a constructor would clear the record at boot.
+struct Crumbs {
+    uint32_t magic;
+    uint32_t uptimeS;
+    uint32_t batteryMv;
+    Stage stage;
+    Cause cause;
+    uint32_t pc;       // where the CPU was when the watchdog or a fault hit, 0 otherwise
+    uint32_t crashes;     // watchdog and fault resets since the record was last lost
+    uint32_t bootFaults;  // faults in a row, each within a minute of boot
+    uint32_t check;
+};
+// .noinit is placed by linker/meshpocket.ld, in RAM that nothing clears.
+static_assert(sizeof(Crumbs) <= 64, "record outgrew the NOINIT region in linker/meshpocket.ld");
+__attribute__((section(".noinit"))) volatile Crumbs crumbs;
+
+// Per build, so a record left by the previous firmware (a UF2 update ends in
+// a soft reset) is not shown with this build's addresses.
+constexpr uint32_t fnv1a(const char* s, uint32_t h = 2166136261u) {
+    return *s ? fnv1a(s + 1, (h ^ (uint8_t)*s) * 16777619u) : h;
+}
+// scripts/build_stamp.py sets BUILD_STAMP anew for every build.
+#ifndef BUILD_STAMP
+#define BUILD_STAMP __DATE__ " " __TIME__
+#endif
+constexpr uint32_t kCrumbsMagic = fnv1a(BUILD_STAMP);
+
+// The previous run's record, copied at boot.
+bool prevValid = false;
+uint32_t prevUptimeS = 0, prevBatteryMv = 0, prevPc = 0;
+Stage prevStage = Stage::Boot;
+Cause prevCause = Cause::None;
+
+uint32_t crumbsCheck() {
+    return crumbs.magic ^ crumbs.uptimeS ^ crumbs.batteryMv ^ (uint32_t)crumbs.stage ^ (uint32_t)crumbs.cause ^
+           crumbs.pc ^ crumbs.crashes ^ crumbs.bootFaults ^ 0xA5A5A5A5;
+}
+
+// With interrupts off, so the watchdog handler never sees a half-written record.
+template <typename F>
+void editCrumbs(F f) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    f();
+    crumbs.check = crumbsCheck();
+    __set_PRIMASK(primask);
+}
+
+void setStage(Stage s) {
+    editCrumbs([s] { crumbs.stage = s; });
+}
+
+class StageScope {
+   public:
+    explicit StageScope(Stage s) : prev_(crumbs.stage) { setStage(s); }
+    ~StageScope() { setStage(prev_); }
+
+   private:
+    Stage prev_;
+};
 
 // What the pager knows about its link to the bases.
 uint16_t homeBase = 0;         // base whose messages and TIME we take; its beacons set env
@@ -181,6 +276,11 @@ bool seenNonce(uint32_t nonce) {
 }
 uint32_t timeRetryMs = kTimeRetryMinMs;
 uint32_t lastListen = 0;
+bool radioDown = false;  // the last listen() could not start RX, even after a reset
+uint32_t radioRetryAt = 0;
+uint32_t radioRetryMs = kRadioRetryMinMs;
+uint32_t lastBatteryCheckMs = 0;
+bool batteryWasLow = false;  // the previous periodic reading was below kShutdownMv
 
 Message* msgAt(int i) {
     if (i < 0 || i >= historyCount) return nullptr;
@@ -300,29 +400,62 @@ uint32_t batteryMillivolts() {
     return raw / 4.0f / 4096.0f * 3000.0f * BATTERY_ADC_MULTIPLIER;
 }
 
-void listen() {
-    lastListen = millis();
+// The whole radio setup. begin() pulses the SX1262 reset line first, so this
+// also revives a chip that stopped answering.
+int16_t setupRadio() {
+    StageScope stage(Stage::RadioSetup);
+    radio.clearDio1Action();
+    int16_t st = radio.begin(pager::freqMHz(cfg.freqKHz), pager::kBandwidthKHz, pager::modeSF(cfg.modem.mode),
+                             cfg.modem.cr, pager::kSyncWord, cfg.power, pager::preambleSymbols(cfg.modem),
+                             pager::kTcxoVoltage, false);
+    if (st == RADIOLIB_ERR_NONE) st = radio.setDio2AsRfSwitch(true);
+    if (st == RADIOLIB_ERR_NONE) st = pager::configureRadio(radio, cfg.freqKHz, cfg.modem, cfg.power);
+    radio.setDio1Action(onRadioIrq);
+    return st;
+}
+
+int16_t startRx() {
     // Header and CRC errors also raise DIO1, so a garbled packet wakes us to
     // re-arm instead of leaving the radio in continuous RX until the watchdog.
     constexpr RadioLibIrqFlags_t kMask =
         (1UL << RADIOLIB_IRQ_RX_DONE) | (1UL << RADIOLIB_IRQ_HEADER_ERR) | (1UL << RADIOLIB_IRQ_CRC_ERR);
-    int16_t st = radio.startReceiveDutyCycleAuto(pager::preambleSymbols(cfg.modem), pager::kMinRxSymbols,
-                                                 RADIOLIB_IRQ_RX_DEFAULT_FLAGS, kMask);
+    return radio.startReceiveDutyCycleAuto(pager::preambleSymbols(cfg.modem), pager::kMinRxSymbols,
+                                           RADIOLIB_IRQ_RX_DEFAULT_FLAGS, kMask);
+}
+
+// The loop keeps feeding the watchdog while the radio is dead, so a chip that
+// stops answering is reset here, and again after a growing interval until it
+// works. Until then no base is heard, and the header says "нет связи" after
+// kNoLinkMs.
+void listen() {
+    StageScope stage(Stage::Listen);
+    lastListen = millis();
+    int16_t st = startRx();
     if (st != RADIOLIB_ERR_NONE) {
         radio.standby();  // one retry from a known state
-        st = radio.startReceiveDutyCycleAuto(pager::preambleSymbols(cfg.modem), pager::kMinRxSymbols,
-                                             RADIOLIB_IRQ_RX_DEFAULT_FLAGS, kMask);
+        st = startRx();
     }
     if (st != RADIOLIB_ERR_NONE) {
-        Serial.printf("rx duty cycle failed: %d\n", st);
-        lastListen = millis() - kRxWatchdogMs;  // retry at the next wake, not in 5 min
+        Serial.printf("rx start failed: %d, resetting the radio\n", st);
+        st = setupRadio();
+        if (st == RADIOLIB_ERR_NONE) st = startRx();
     }
+    if (st == RADIOLIB_ERR_NONE) {
+        radioDown = false;
+        radioRetryMs = kRadioRetryMinMs;
+        return;
+    }
+    Serial.printf("rx start failed after reset: %d\n", st);
+    radioDown = true;
+    radioRetryAt = millis() + radioRetryMs;
+    radioRetryMs = min(radioRetryMs * 2, kRadioRetryMaxMs);
 }
 
 // Every pager packet goes to a base, which listens continuously, so it uses
 // the short preamble, and starts with our battery voltage. extra follows it.
 // Leaves the radio in standby; the caller re-arms RX with listen().
 void send(pager::Type type, uint16_t dst, uint16_t seq, const uint8_t* extra, size_t extraLen) {
+    StageScope stage(Stage::Send);
     pager::Packet pkt{};
     pkt.type = type;
     pkt.dst = dst;
@@ -485,17 +618,20 @@ bool noLink() {
 bool lowBattery() { return lastBatteryMv && lastBatteryMv < kLowBatteryMv; }
 
 const char* resetReasonText() {
-    if (resetReason & POWER_RESETREAS_DOG_Msk) return "watchdog";
+    if (prevCause == Cause::Fault) return "сбой";  // a soft reset by our fault handler
+    if ((resetReason & POWER_RESETREAS_DOG_Msk) || prevCause == Cause::Watchdog) return "watchdog";
     if (resetReason & POWER_RESETREAS_LOCKUP_Msk) return "lockup";
     if (resetReason & POWER_RESETREAS_SREQ_Msk) return "soft";
     if (resetReason & POWER_RESETREAS_RESETPIN_Msk) return "reset";
-    return "питание";
+    if (resetReason & POWER_RESETREAS_VBUS_Msk) return "USB";  // woken from powerOff()
+    // RAM survived, so the power did not go away.
+    return prevValid ? "?" : "питание";
 }
 
 // Diagnostics body: what a range test or a support call needs.
 void drawDiagnostics() {
     char line[80];
-    int y = 30;
+    int y = 28;  // first row just under the header
     auto row = [&](const char* t) {
         text.setCursor(2, y);
         text.print(t);
@@ -519,10 +655,24 @@ void drawDiagnostics() {
              (unsigned long)(lastBatteryMv % 1000 / 10), usbPower() ? "да" : "нет", clk.valid ? "есть" : "нет");
     row(line);
     uint32_t up = millis() / 60000;
-    snprintf(line, sizeof(line), "работает %lu ч %lu мин, сброс: %s", (unsigned long)(up / 60), (unsigned long)(up % 60),
-             resetReasonText());
+    int n = snprintf(line, sizeof(line), "работает %lu ч %lu м, сброс: %s", (unsigned long)(up / 60),
+                     (unsigned long)(up % 60), resetReasonText());
+    bool crashed = prevCause != Cause::None || (resetReason & kCrashResetMask);
+    if (crashed && crumbs.crashes > 1) snprintf(line + n, sizeof(line) - n, " x%lu", (unsigned long)crumbs.crashes);
     row(line);
-    row("сборка " __DATE__);
+    if (prevValid) {
+        uint32_t prevMin = prevUptimeS / 60;
+        snprintf(line, sizeof(line), "до сброса %lu ч %lu м, %lu.%02lu В, %s", (unsigned long)(prevMin / 60),
+                 (unsigned long)(prevMin % 60), (unsigned long)(prevBatteryMv / 1000),
+                 (unsigned long)(prevBatteryMv % 1000 / 10), stageText(prevStage));
+    } else {
+        snprintf(line, sizeof(line), "до сброса: нет данных");
+    }
+    row(line);
+    // The PC means something only with the ELF of the same build.
+    n = snprintf(line, sizeof(line), "сборка %s", BUILD_STAMP);
+    if (prevPc) snprintf(line + n, sizeof(line) - n, ", PC %08lX", (unsigned long)prevPc);
+    row(line);
     text.setCursor(2, display.height() - 3);
     text.print("нажми: назад");
 }
@@ -534,6 +684,7 @@ enum class Refresh { Auto, NoFull, Full, HeaderOnly };
 // takes ~2 s and flashes). HeaderOnly: the clock tick; it does not count
 // toward the limit, the periodic full refresh clears its ghosting.
 void redraw(Refresh mode = Refresh::Auto) {
+    StageScope stage(Stage::Draw);
     if (mode == Refresh::HeaderOnly) {
         display.setPartialWindow(0, 0, display.width(), kHeaderHeight);
     } else if (mode == Refresh::Full || (mode == Refresh::Auto && fastRefreshes >= kFastRefreshesPerFull)) {
@@ -622,6 +773,7 @@ void redraw(Refresh mode = Refresh::Auto) {
 // Boot screen: a pager with radio waves on the left, the name and the
 // author on the right. Shown once per power-on.
 void drawSplash() {
+    StageScope stage(Stage::Draw);
     const uint16_t ink = GxEPD_BLACK, paper = GxEPD_WHITE;
     display.setFullWindow();
     display.firstPage();
@@ -659,7 +811,7 @@ void drawSplash() {
         text.setCursor(98, 98);
         text.print("разработчик: Lmakhmutov");
         text.setCursor(98, 113);
-        text.print("сборка " __DATE__);
+        text.print("сборка " BUILD_STAMP);
     } while (display.nextPage());
 }
 
@@ -683,6 +835,7 @@ void takeEnv(const pager::Packet& pkt) {
 }
 
 bool handlePacket() {
+    StageScope stage(Stage::Packet);
     uint8_t buf[256];  // a foreign LoRa packet can be up to 255 bytes
     size_t n = radio.getPacketLength();
     if (n > sizeof(buf)) n = sizeof(buf);
@@ -811,6 +964,66 @@ void addLocalMessage(const char* textUtf8) {
     viewPage = 0;
 }
 
+void drawPowerOff(uint32_t mv) {
+    StageScope stage(Stage::Draw);
+    display.setFullWindow();
+    display.firstPage();
+    do {
+        display.fillScreen(GxEPD_WHITE);
+        text.setForegroundColor(GxEPD_BLACK);
+        text.setBackgroundColor(GxEPD_WHITE);
+        text.setFont(u8g2_font_10x20_t_cyrillic);
+        text.setCursor(2, 24);
+        text.print("Батарея разряжена");
+        text.setFont(u8g2_font_6x13_t_cyrillic);
+        char msg[200];
+        snprintf(msg, sizeof(msg),
+                 "Пейджер выключен и сообщения не принимает. Подключи кабель USB, и он включится сам.\n"
+                 "Батарея %lu.%02lu В",
+                 (unsigned long)(mv / 1000), (unsigned long)(mv % 1000 / 10));
+        drawWrapped(msg, 2, 46, 13, display.width() - 4, 0, 6, true);
+    } while (display.nextPage());
+    display.hibernate();
+}
+
+// System OFF: the chip draws well under a microamp and RAM is lost. A USB
+// cable (VBUS) or the reset button starts it again. The user button does not:
+// the UF2 bootloader may take a button held at reset as a request for DFU.
+[[noreturn]] void powerOff(uint32_t mv) {
+    radio.clearDio1Action();
+    radio.standby();  // SetSleep is taken only from standby, not mid RX duty cycle
+    radio.sleep(false);
+    detachInterrupt(digitalPinToInterrupt(PIN_BUTTON1));
+    drawPowerOff(mv);
+    digitalWrite(PIN_LED1, !LED_STATE_ON);
+    // VBUS wakes the chip only on a rising edge, so a cable plugged in during
+    // the notice refresh would leave it off.
+    if (usbPower()) NVIC_SystemReset();
+    NRF_POWER->SYSTEMOFF = 1;
+    __DSB();
+    while (true) {
+    }
+}
+
+bool belowShutdown(uint32_t mv) { return mv && mv < kShutdownMv && !usbPower(); }
+// After a crash only kShutdownMv applies: System OFF would wipe the record
+// before anyone saw it.
+bool belowBoot(uint32_t mv) {
+    bool crashRestart =
+        prevCause != Cause::None || (resetReason & (kCrashResetMask | POWER_RESETREAS_SREQ_Msk));
+    return mv && mv < (crashRestart ? kShutdownMv : kBootMinMv) && !usbPower();
+}
+
+// Every kBatteryCheckMs, also while the header is not redrawn (low battery).
+void checkBattery() {
+    if (millis() - lastBatteryCheckMs < kBatteryCheckMs) return;
+    lastBatteryCheckMs = millis();
+    lastBatteryMv = batteryMillivolts();
+    bool low = belowShutdown(lastBatteryMv);
+    if (low && batteryWasLow) powerOff(lastBatteryMv);
+    batteryWasLow = low;
+}
+
 // Leaves the radio in standby, like send(). Carries our name so bases can
 // show it.
 void requestTime() {
@@ -824,6 +1037,7 @@ void requestTime() {
 
 // Returns true if it transmitted, so the caller knows RX needs re-arming.
 bool handleButton(uint8_t shorts, uint8_t holds) {
+    StageScope stage(Stage::Button);
     lastPressMs = millis();
     if (historyCount == 0) return false;
 
@@ -892,7 +1106,65 @@ uint32_t sleepMs() {
     return ms;
 }
 
+// Copies the previous run's record, if RAM kept it, and starts a new one.
+void takeCrumbs() {
+    prevValid = crumbs.magic == kCrumbsMagic && crumbs.check == crumbsCheck();
+    uint32_t crashes = 0, bootFaults = 0;
+    if (prevValid) {
+        prevUptimeS = crumbs.uptimeS;
+        prevBatteryMv = crumbs.batteryMv;
+        prevStage = crumbs.stage;
+        prevCause = crumbs.cause;
+        prevPc = crumbs.pc;
+        bool crashed = prevCause != Cause::None || (resetReason & kCrashResetMask);
+        crashes = crumbs.crashes + (crashed ? 1 : 0);
+        if (prevCause == Cause::Fault && prevUptimeS < 60) bootFaults = crumbs.bootFaults + 1;
+    }
+    editCrumbs([crashes, bootFaults] {
+        crumbs.magic = kCrumbsMagic;
+        crumbs.uptimeS = 0;
+        crumbs.batteryMv = 0;
+        crumbs.stage = Stage::Boot;
+        crumbs.cause = Cause::None;
+        crumbs.pc = 0;
+        crumbs.crashes = crashes;
+        crumbs.bootFaults = bootFaults;
+    });
+}
+
 }  // namespace
+
+// Both handlers get the stacked exception frame (r0-r3, r12, lr, pc, xpsr)
+// from whichever stack the interrupted code used.
+#define PASS_EXCEPTION_FRAME_TO(fn) \
+    __asm volatile(                 \
+        "tst lr, #4\n"              \
+        "ite eq\n"                  \
+        "mrseq r0, msp\n"           \
+        "mrsne r0, psp\n"           \
+        "b " #fn "\n")
+
+// The watchdog raises TIMEOUT two 32 kHz cycles before the reset: enough to
+// note the interrupted PC. Priority 0 runs above FreeRTOS critical sections,
+// so only a hang with interrupts off or inside a fault handler leaves no PC.
+extern "C" __attribute__((used)) void watchdogFired(const uint32_t* frame) {
+    crumbs.cause = Cause::Watchdog;
+    crumbs.pc = frame[6];
+    crumbs.check = crumbsCheck();
+}
+
+extern "C" __attribute__((naked)) void WDT_IRQHandler() { PASS_EXCEPTION_FRAME_TO(watchdogFired); }
+
+// Without this a fault spins in the startup's default handler until the
+// watchdog, which cannot preempt it and so records nothing.
+extern "C" __attribute__((used)) void faultFired(const uint32_t* frame) {
+    crumbs.cause = Cause::Fault;
+    crumbs.pc = frame[6];
+    crumbs.check = crumbsCheck();
+    NVIC_SystemReset();
+}
+
+extern "C" __attribute__((naked)) void HardFault_Handler() { PASS_EXCEPTION_FRAME_TO(faultFired); }
 
 // Hardware watchdog: resets the pager if the loop stops (a hang, or the
 // radio failing to start). Runs during sleep; costs about 1 uA.
@@ -903,19 +1175,36 @@ void startWatchdog() {
     NRF_WDT->CONFIG = (WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos) | (WDT_CONFIG_HALT_Pause << WDT_CONFIG_HALT_Pos);
     NRF_WDT->CRV = kWatchdogS * 32768;
     NRF_WDT->RREN = WDT_RREN_RR0_Msk;
+    NRF_WDT->INTENSET = WDT_INTENSET_TIMEOUT_Msk;
+    NVIC_SetPriority(WDT_IRQn, 0);
+    NVIC_EnableIRQ(WDT_IRQn);
     NRF_WDT->TASKS_START = 1;
+    // After a soft reset the watchdog is still running with its old count and
+    // ignores the writes above; give setup() a full period.
+    NRF_WDT->RR[0] = WDT_RR_RR_Reload;
 }
 
 void setup() {
     Serial.begin(115200);
-    resetReason = NRF_POWER->RESETREAS;
-    NRF_POWER->RESETREAS = 0xFFFFFFFF;  // write-1-to-clear, so the next boot reports its own cause
+    resetReason = readResetReason();
+    takeCrumbs();
     myId = NRF_FICR->DEVICEID[0] & 0xFFFF;
     if (myId == pager::kBroadcast) myId = 0xFFFE;
     randomSeed(hwRandom());
 
     wakeSem = xSemaphoreCreateBinary();
     startWatchdog();
+
+    // A fault that recurs at every boot would restart the pager every few
+    // seconds, each time with a full e-ink refresh. Slow such a loop down.
+    if (crumbs.bootFaults >= 2) {
+        uint32_t waitMin = crumbs.bootFaults - 1;
+        if (waitMin > 10) waitMin = 10;
+        while (waitMin--) {
+            NRF_WDT->RR[0] = WDT_RR_RR_Reload;
+            delay(60000);
+        }
+    }
 
     bool fsOk = loadConfig(cfg);
     bool provisioned = fsOk && applyProvisioning(cfg);
@@ -932,30 +1221,30 @@ void setup() {
     display.init(0, true, 10, false);
     display.setRotation(kRotation);
     text.begin(display);
+
+    // The radio comes up first so that powerOff() can put it to sleep: an
+    // nRF reset leaves the SX1262 in whatever mode it was.
+    SPI.begin();
+    int16_t st = setupRadio();
+
+    // Before the splash: its full refresh is the load a weak battery fails
+    // under. Two readings, so one bad sample does not switch the pager off.
+    uint32_t mv = batteryMillivolts();
+    if (belowBoot(mv)) {
+        delay(50);
+        mv = batteryMillivolts();
+        if (belowBoot(mv)) powerOff(mv);
+    }
+    lastBatteryMv = mv;
+
     drawSplash();
     uint32_t splashShown = millis();
-
-    SPI.begin();
-    int16_t st = radio.begin(pager::freqMHz(cfg.freqKHz), pager::kBandwidthKHz,
-                             pager::modeSF(cfg.modem.mode), cfg.modem.cr, pager::kSyncWord,
-                             cfg.power, pager::preambleSymbols(cfg.modem),
-                             pager::kTcxoVoltage, false);
-    if (st == RADIOLIB_ERR_NONE) st = radio.setDio2AsRfSwitch(true);
-    if (st == RADIOLIB_ERR_NONE) st = pager::configureRadio(radio, cfg.freqKHz, cfg.modem, cfg.power);
     if (st != RADIOLIB_ERR_NONE) {
-        historyHead = 0;
-        historyCount = 1;
-        history[0].read = true;
-        snprintf(history[0].text, sizeof(history[0].text), "Ошибка радио: %d. Нажми reset", st);
-        redraw(Refresh::Full);
-        // Keep the error on screen. Feeding the watchdog here avoids a reboot
-        // loop that would redraw the e-ink every 3 minutes and drain the battery.
-        while (true) {
-            NRF_WDT->RR[0] = WDT_RR_RR_Reload;
-            delay(60000);
-        }
+        // listen() keeps resetting the chip until it answers.
+        char msg[128];  // Cyrillic takes two bytes a letter
+        snprintf(msg, sizeof(msg), "При запуске радио не ответило (ошибка %d)", st);
+        addLocalMessage(msg);
     }
-    radio.setDio1Action(onRadioIrq);
 
     if (!fsOk) addLocalMessage("Ошибка flash: настройки не сохраняются");
     if (provisioned) {
@@ -975,10 +1264,23 @@ void setup() {
 void loop() {
     // Sleep until the radio, the button or a timer. FreeRTOS tickless idle
     // puts the nRF52 into System ON sleep while we wait here.
+    // Fed on both sides of the sleep, so a slow pass (a dead radio's
+    // timeouts) does not add to a full kIdleWakeMs sleep.
+    NRF_WDT->RR[0] = WDT_RR_RR_Reload;
+    setStage(Stage::Sleep);
     xSemaphoreTake(wakeSem, pdMS_TO_TICKS(sleepMs()));
     NRF_WDT->RR[0] = WDT_RR_RR_Reload;  // the loop runs at least every kIdleWakeMs
-    bool rearm = millis() - lastListen >= kRxWatchdogMs;
+    editCrumbs([] {
+        crumbs.stage = Stage::Loop;
+        crumbs.uptimeS = millis() / 1000;
+        crumbs.batteryMv = lastBatteryMv;
+    });
+    bool rearm = radioDown ? (int32_t)(millis() - radioRetryAt) >= 0 : millis() - lastListen >= kRxWatchdogMs;
     bool drawn = false;
+
+    // Before the radio and any redraw, so a message is not ACKed and drawn
+    // just ahead of switching off.
+    checkBattery();
 
     // Radio first: a packet sitting in the FIFO would be overwritten by a TX.
     uint8_t shorts, holds, diags;
