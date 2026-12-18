@@ -85,6 +85,7 @@
 #include <atomic>
 #include <vector>
 #include <esp_sntp.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 
 #include "pager_proto.h"
@@ -112,6 +113,7 @@ constexpr int kMaxQueued = kLogSize / 2;  // so queued entries are never overwri
 constexpr int kMaxPagers = 32;
 // Pager registry and message log live in LittleFS so a power cut loses
 // neither names nor queued messages.
+constexpr const char* kFsMount = "/littlefs";  // LittleFS mount point in the VFS, for stat()
 constexpr const char* kPagersFile = "/pagers.json";
 constexpr const char* kOldMessagesFile = "/messages.json";  // the whole log in one file, read once to migrate
 constexpr const char* kMessagesDir = "/msg";               // one file per log slot, plus the seq counter
@@ -476,8 +478,6 @@ uint32_t nowUnix() {
     return t > 1700000000 ? (uint32_t)t : 0;
 }
 
-// Writes JSON to a temp file and renames it, so a power cut mid-write
-// leaves the previous file intact.
 // Writes to a temp file and renames it, so a power cut mid-write leaves the
 // previous file intact.
 bool writeTextFile(const char* path, const String& text) {
@@ -509,7 +509,15 @@ bool writeJsonFile(const char* path, JsonDocument& doc) {
     return ok;
 }
 
+// LittleFS.open(path, "r") logs an [E] line when the file is missing, and
+// empty log slots are normal; stat() checks quietly.
+bool fileExists(const char* path) {
+    struct stat st;
+    return stat((String(kFsMount) + path).c_str(), &st) == 0;
+}
+
 bool readJsonFile(const char* path, JsonDocument& doc) {
+    if (!fileExists(path)) return false;
     File f = LittleFS.open(path, "r");
     if (!f) return false;
     bool ok = !deserializeJson(doc, f);
@@ -910,7 +918,7 @@ void startAp() {
     // still guards it.
     WiFi.softAP(apSsid);
     dns.start(53, "*", WiFi.softAPIP());  // captive portal: every name -> us
-    Serial.printf("AP %s up at %s\n", apSsid, WiFi.softAPIP().toString().c_str());
+    Serial.printf("AP %s up at %s\r\n", apSsid, WiFi.softAPIP().toString().c_str());
 }
 
 void stopAp() {
@@ -965,7 +973,7 @@ void netLoop() {
             break;
         case Net::ApTrying:
             if (connected) {
-                Serial.printf("WiFi up: http://%s/\n", WiFi.localIP().toString().c_str());
+                Serial.printf("WiFi up: http://%s/\r\n", WiFi.localIP().toString().c_str());
                 setNet(Net::ApLinger);
             } else if (inState > kStaConnectMs) {
                 stopStaRetries();
@@ -1084,7 +1092,7 @@ void probeSensor() {
                     env.type = Sensor::Bmp280;
                 }
             }
-            Serial.printf("sensor 0x%02X at 0x%02X on %s: %s\n", id, addr, b.name,
+            Serial.printf("sensor 0x%02X at 0x%02X on %s: %s\r\n", id, addr, b.name,
                           env.type == Sensor::Bme280 ? "BME280" : env.type == Sensor::Bmp280 ? "BMP280" : "unknown");
             return;
         }
@@ -1100,7 +1108,7 @@ void probeRtc() {
         rtcInfo.bus = b.name;
         rtcInfo.lostPower = rtc.lostPower();
         if (rtcInfo.lostPower) {
-            Serial.printf("DS3231 on %s lost power; waiting for NTP or the browser\n", b.name);
+            Serial.printf("DS3231 on %s lost power; waiting for NTP or the browser\r\n", b.name);
             return;
         }
         // Wait for the seconds register to tick so the system clock starts
@@ -1112,7 +1120,7 @@ void probeRtc() {
             settimeofday(&tv, nullptr);
             timeSource = "rtc";
         }
-        Serial.printf("DS3231 on %s, time %lu\n", b.name, (unsigned long)t);
+        Serial.printf("DS3231 on %s, time %lu\r\n", b.name, (unsigned long)t);
         return;
     }
 }
@@ -1269,7 +1277,7 @@ Tx radioSend(pager::Packet& pkt, bool stamp = false) {
     int16_t cad = cadOnce();  // ~2 symbols: another base or pager on air?
     if (cad != RADIOLIB_CHANNEL_FREE) {
         if (cad != RADIOLIB_LORA_DETECTED) {
-            Serial.printf("CAD failed: %d\n", cad);
+            Serial.printf("CAD failed: %d\r\n", cad);
             setStatus("радио: CAD ошибка %d", cad);
         }
         radio.setDio1Action(onRadioIrq);
@@ -1289,7 +1297,7 @@ Tx radioSend(pager::Packet& pkt, bool stamp = false) {
     int16_t st = radio.startTransmit(buf, n);
     if (st != RADIOLIB_ERR_NONE) {
         // Nothing went on air: retried like a busy channel, no airtime charged.
-        Serial.printf("tx failed: %d\n", st);
+        Serial.printf("tx failed: %d\r\n", st);
         setStatus("радио: ошибка %d", st);
         listen();
         return Tx::Busy;
@@ -1381,7 +1389,7 @@ Tx sendBeacon() {
     pkt.payload[pager::kTimePayloadLen] = flags;
     Tx r = radioSend(pkt, flags & pager::kBeaconHasTime);
     if (r == Tx::Sent) {
-        Serial.printf("beacon sent (time %d, env %d)\n", !!(flags & pager::kBeaconHasTime),
+        Serial.printf("beacon sent (time %d, env %d)\r\n", !!(flags & pager::kBeaconHasTime),
                       !!(flags & pager::kBeaconHasEnv));
     }
     return r;
@@ -1528,7 +1536,7 @@ void messageFromJson(JsonObjectConst o) {
 
 bool loadMessages() {
     LittleFS.mkdir(kMessagesDir);
-    File f = LittleFS.open(kMessagesSeqFile, "r");
+    File f = fileExists(kMessagesSeqFile) ? LittleFS.open(kMessagesSeqFile, "r") : File();
     bool haveSeq = f;
     if (f) {
         txSeq = f.readString().toInt();
@@ -1546,7 +1554,7 @@ bool loadMessages() {
         messagesDirty = messagesUrgent = true;
         return true;
     }
-    if (LittleFS.exists(kOldMessagesFile)) LittleFS.remove(kOldMessagesFile);
+    if (fileExists(kOldMessagesFile)) LittleFS.remove(kOldMessagesFile);
     bool any = false;
     for (int i = 0; i < kLogSize; i++) {
         JsonDocument one;
@@ -2051,12 +2059,12 @@ void mqttTaskLoop(void*) {
                                    true, "offline");
             retryMs = ok ? kMqttRetryMinMs : min(retryMs * 2, kMqttRetryMaxMs);
             if (!ok) {
-                Serial.printf("MQTT connect to %s failed: %d\n", conf.host.c_str(), mqtt.state());
+                Serial.printf("MQTT connect to %s failed: %d\r\n", conf.host.c_str(), mqtt.state());
                 continue;
             }
             mqtt.publish(conf.statusTopic.c_str(), "online", true);
             for (auto& t : conf.subs) mqtt.subscribe(t.c_str());
-            Serial.printf("MQTT connected to %s\n", conf.host.c_str());
+            Serial.printf("MQTT connected to %s\r\n", conf.host.c_str());
             mqttUp = true;
             mqttJustConnected = true;
         }
@@ -2127,7 +2135,7 @@ void mqttLoop() {
     static bool republish = false;
     uint32_t dropped = mqttDropped;
     if (dropped != droppedSeen) {
-        Serial.printf("MQTT queue full, %u messages dropped so far\n", dropped);
+        Serial.printf("MQTT queue full, %u messages dropped so far\r\n", dropped);
         droppedSeen = dropped;
         republish = true;
     }
@@ -2250,7 +2258,7 @@ void handlePacket(const RxPacket& rx) {
         default:
             return;
     }
-    Serial.printf("%s: %s seq %u rssi %d snr %.1f\n", who, stateName(m ? m->state : State::Empty), pkt.seq,
+    Serial.printf("%s: %s seq %u rssi %d snr %.1f\r\n", who, stateName(m ? m->state : State::Empty), pkt.seq,
                   rssi, rx.snr);
     draw();
 }
@@ -2314,7 +2322,7 @@ void drainRx() {
     static uint32_t droppedSeen = 0;
     uint32_t dropped = rxDropped;
     if (dropped != droppedSeen) {
-        Serial.printf("rx queue full, %u packets dropped so far\n", dropped);
+        Serial.printf("rx queue full, %u packets dropped so far\r\n", dropped);
         droppedSeen = dropped;
     }
 }
@@ -3596,7 +3604,7 @@ void setup() {
     // STA interface starts.
     WiFi.setHostname(cfg.hostname.c_str());
     WiFi.mode(WIFI_STA);  // RF on, so esp_random() below is truly random
-    if (!LittleFS.begin(true)) Serial.println("LittleFS failed; registry and log will not persist");
+    if (!LittleFS.begin(true, kFsMount)) Serial.println("LittleFS failed; registry and log will not persist");
     loadPagers();
     bool restored = loadMessages();
     cipher.setKey(cfg.keySet ? cfg.key : pager::kDefaultKey);
@@ -3661,12 +3669,12 @@ void setup() {
     }
 
     if (freqMovedFromKHz) {
-        Serial.printf("frequency %.3f MHz is not a channel of region %s, moved to %.3f\n",
+        Serial.printf("frequency %.3f MHz is not a channel of region %s, moved to %.3f\r\n",
                       pager::freqMHz(freqMovedFromKHz), cfg.region.c_str(), pager::freqMHz(cfg.freqKHz));
         setStatus("частота > %lu.%03lu", (unsigned long)(cfg.freqKHz / 1000), (unsigned long)(cfg.freqKHz % 1000));
         statusUntil = millis() + 30000;
     }
-    Serial.printf("base %04X ready, %.3f MHz, mode %d, %d dBm\n", myId, pager::freqMHz(cfg.freqKHz), cfg.mode,
+    Serial.printf("base %04X ready, %.3f MHz, mode %d, %d dBm\r\n", myId, pager::freqMHz(cfg.freqKHz), cfg.mode,
                   cfg.power);
     draw();
     listen();
