@@ -58,6 +58,10 @@
 //                        records delivery and RSSI/SNR both ways; {"action": "stop"};
 //                        GET /api/rangetest for progress and results
 //   POST /api/reboot
+//   POST /api/update     new base firmware as a multipart file upload, base-merged.bin
+//                        or firmware.bin, with the header "X-Update: 1", to the base's
+//                        IP or <hostname>.local; the base reboots into it. Not over
+//                        the setup AP.
 // With an API token set, /api/* needs "Authorization: Bearer <token>".
 //
 // Serial: "hello" broadcasts, "@1A2B hello" or "@Маша hello" goes to one pager.
@@ -80,17 +84,27 @@
 #include <RadioLib.h>
 #include <SPI.h>
 #include <U8g2lib.h>
+#include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <atomic>
 #include <vector>
+#include <esp_app_format.h>
+#include <esp_ota_ops.h>
 #include <esp_sntp.h>
+#include <lwip/sockets.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 
 #include "pager_proto.h"
 #include "regions.h"
 #include "web_page.h"
+
+// Web updates count on the bootloader going back to the previous firmware
+// when a new one fails on trial (confirmFirmware()).
+#ifndef CONFIG_APP_ROLLBACK_ENABLE
+#error "the base needs a core built with CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE"
+#endif
 
 namespace {
 
@@ -145,6 +159,10 @@ constexpr uint32_t kBeaconEveryMs = 30 * 60000UL;
 constexpr uint32_t kBeaconFirstMs = 30000;
 
 constexpr uint32_t kStatusShowMs = 3000;  // an event replaces the IP row this long
+// A web-updated firmware that runs this long with WiFi up is kept (confirmFirmware()).
+constexpr uint64_t kFirmwareConfirmMs = 60000;
+// One on trial that has not finished setup() by then restarts and goes back.
+constexpr uint64_t kBootGuardUs = 60 * 1000000ULL;
 
 SPIClass loraSpi(FSPI);
 SX1262 radio = new Module(kLoraNss, kLoraDio1, kLoraRst, kLoraBusy, loraSpi);
@@ -309,6 +327,8 @@ char apSsid[24];
 bool reconnectRequested = false;  // set by /api/settings, handled in loop()
 bool ipOnlyChange = false;        // reconnect without opening the AP
 bool rebootRequested = false;
+// Running a web-updated firmware that is not confirmed yet (confirmFirmware()).
+bool firmwareTrial = false;
 
 enum class State : uint8_t { Empty, Queued, Sending, Delivered, Read, Failed };
 
@@ -2438,7 +2458,15 @@ void runScan() {
 
 // ---- HTTP ----
 
-bool viaAp() { return apActive() && server.client().localIP() == WiFi.softAPIP(); }
+// By the client's address as well: lwIP takes a packet that comes in on the
+// AP for the STA's address too, so an AP client can reach the base under its
+// home network address.
+bool viaAp() {
+    if (!apActive()) return false;
+    WiFiClient c = server.client();
+    IPAddress ap = WiFi.softAPIP(), peer = c.remoteIP();
+    return c.localIP() == ap || (peer[0] == ap[0] && peer[1] == ap[1] && peer[2] == ap[2]);  // the AP's /24
+}
 
 // Handlers run under stateLock and leave their answer here; locked() sends
 // it after giving the lock up, so a slow client never holds loop() back.
@@ -2476,9 +2504,10 @@ WebServer::THandlerFunction locked(void (*handler)()) {
     };
 }
 
+bool tokenOk() { return cfg.apiToken.isEmpty() || server.header("Authorization") == "Bearer " + cfg.apiToken; }
+
 bool authorized() {
-    if (cfg.apiToken.isEmpty()) return true;
-    if (server.header("Authorization") == "Bearer " + cfg.apiToken) return true;
+    if (tokenOk()) return true;
     reply(401, "application/json", "{\"error\":\"unauthorized\"}");
     return false;
 }
@@ -2677,7 +2706,8 @@ void statusJson(JsonDocument& doc) {
     doc["name"] = baseDisplayName();
     doc["ip"] = WiFi.localIP().toString();
     doc["wifi_rssi"] = WiFi.RSSI();
-    doc["firmware_built"] = __DATE__ " " __TIME__;
+    doc["firmware_built"] = BUILD_STAMP;
+    doc["firmware_on_trial"] = firmwareTrial;
     doc["pager_firmware_bytes"] = (uint32_t)(pagerUf2End - pagerUf2Start);
     doc["mqtt_connected"] = (bool)mqttUp;
     doc["queued"] = queuedCount();
@@ -3485,9 +3515,221 @@ void apiRangeTestPost() {
     apiRangeTestGet();
 }
 
+// ---- Web update ----
+//
+// POST /api/update takes firmware.bin (the app) or base-merged.bin, whose
+// first 64 KB hold the bootloader, the partition table and otadata; its app
+// starts at 0x10000. The app goes to the other OTA slot and becomes the boot
+// one only when the whole request is in and the image's checksum and hash
+// verify, so a cut or broken upload leaves the running firmware in place.
+//
+// The bootloader then starts it on trial: until confirmFirmware() runs, any
+// reset brings the previous firmware back.
+
+constexpr size_t kMergedAppOffset = 0x10000;
+// Image header, first segment header and the magic word of the app
+// description that opens the first segment: enough to tell an app image
+// from the bootloader image at the start of base-merged.bin.
+constexpr size_t kAppHeadLen = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(uint32_t);
+
+// The upload in progress; only the web task touches it.
+struct OtaUpload {
+    int code = 0;  // HTTP status of the first error, 0 = none so far
+    const char* error = "";
+    bool begun = false;     // Update.begin() done, the app goes to flash
+    bool complete = false;  // the whole file is written; apiUpdate() activates it
+    size_t pos = 0;         // bytes of the file seen
+    size_t skip = 0;        // leading bytes of the file that are not the app
+    uint8_t head[kAppHeadLen] = {};
+    size_t headLen = 0;
+} ota;
+
+// True while the running firmware came from a web update and is not yet
+// confirmed. The boot partition check keeps a newly written image, which
+// owns the active otadata entry, from being confirmed in its place.
+bool firmwareOnTrial() {
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    esp_ota_img_states_t st;
+    return esp_ota_get_boot_partition() == running && esp_ota_get_state_partition(running, &st) == ESP_OK &&
+           st == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
+// Keeps a web-updated firmware: after a minute of running with WiFi up,
+// before a restart the base asks for itself, and when the next upload
+// starts. Under stateLock. False while the firmware stays on trial.
+bool confirmFirmware() {
+    static uint32_t failedAt = 0;
+    if (!firmwareTrial) return true;
+    if (failedAt && millis() - failedAt < 60000) return false;  // a failed otadata write: retry in a minute
+    if (!firmwareOnTrial()) {  // another image is already set to boot next
+        firmwareTrial = false;
+        return true;
+    }
+    esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    if (err != ESP_OK) {
+        failedAt = millis() | 1;
+        Serial.printf("confirming the new firmware failed: %s\r\n", esp_err_to_name(err));
+        return false;
+    }
+    firmwareTrial = false;
+    Serial.println("new firmware confirmed");
+    return true;
+}
+
+// A page on another site that points its own DNS name at the base's address
+// (DNS rebinding) is same-origin with the base and can set any header, but
+// its requests still name that site in Host.
+bool hostIsBase() {
+    String host = server.hostHeader();
+    int colon = host.indexOf(':');
+    if (colon >= 0) host.remove(colon);
+    IPAddress ip;
+    return ip.fromString(host) || host.equalsIgnoreCase(cfg.hostname) || host.equalsIgnoreCase(cfg.hostname + ".local");
+}
+
+// Records the first error and drops the partial image. Rejections of the
+// request itself pass screen = false: any web page can cause those.
+void otaFail(int code, const char* error, bool screen = true) {
+    if (ota.code) return;
+    ota.code = code;
+    ota.error = error;
+    if (Update.isRunning()) Update.abort();
+    ota.begun = false;
+    if (!screen) return;
+    Serial.printf("web update failed: %s\r\n", error);
+    Locked lk;
+    setStatus("прошивка: ошибка");
+    draw();
+}
+
+// Runs once the first kAppHeadLen bytes of an image are in ota.head.
+void otaCheckHead() {
+    esp_image_header_t h;
+    memcpy(&h, ota.head, sizeof(h));
+    uint32_t descMagic;
+    memcpy(&descMagic, ota.head + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t), sizeof(descMagic));
+    if (h.magic != ESP_IMAGE_HEADER_MAGIC || h.chip_id != ESP_CHIP_ID_ESP32S3) {
+        return otaFail(400, "not an ESP32-S3 firmware image");
+    }
+    if (descMagic != ESP_APP_DESC_MAGIC_WORD) {
+        // Not an app. At the start of the file that is the bootloader of
+        // base-merged.bin: look for the app at 0x10000.
+        if (ota.skip == 0) {
+            ota.skip = kMergedAppOffset;
+            ota.headLen = 0;
+            return;
+        }
+        return otaFail(400, "no application image in the file");
+    }
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) return otaFail(500, Update.errorString());
+    ota.begun = true;
+    if (Update.write(ota.head, kAppHeadLen) != kAppHeadLen) otaFail(500, Update.errorString());
+}
+
+void otaFeed(const uint8_t* p, size_t n) {
+    while (n && !ota.code) {
+        if (ota.pos < ota.skip) {
+            size_t k = std::min(n, ota.skip - ota.pos);
+            p += k;
+            n -= k;
+            ota.pos += k;
+        } else if (!ota.begun) {
+            size_t k = std::min(n, kAppHeadLen - ota.headLen);
+            memcpy(ota.head + ota.headLen, p, k);
+            ota.headLen += k;
+            p += k;
+            n -= k;
+            ota.pos += k;
+            if (ota.headLen == kAppHeadLen) otaCheckHead();
+        } else {
+            if (Update.write(const_cast<uint8_t*>(p), n) != n) otaFail(500, Update.errorString());
+            ota.pos += n;
+            n = 0;
+        }
+    }
+}
+
+// The file arrives here in pieces while the request is parsed, before
+// apiUpdate() runs. Flash writes happen without stateLock.
+void apiUpdateUpload() {
+    // WebServer calls this for a POST body that is not multipart too, and
+    // then server.upload() refers to nothing.
+    if (!server.header("Content-Type").startsWith("multipart/")) return;
+    HTTPUpload& up = server.upload();
+    switch (up.status) {
+        case UPLOAD_FILE_START: {
+            if (Update.isRunning()) Update.abort();  // an earlier upload that broke off, or an earlier file part
+            ota = OtaUpload{};
+            // WebServer waits for each byte of a file as long as the
+            // connection looks open, also when the upload is rejected below.
+            // Keepalive lets it notice a client that vanished (a phone
+            // leaving WiFi) instead of holding the web task.
+            int fd = server.client().fd(), on = 1, idleS = 10, intervalS = 5, probes = 3;
+            setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idleS, sizeof(idleS));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intervalS, sizeof(intervalS));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
+            Locked lk;
+            if (rebootRequested) return otaFail(503, "rebooting", false);
+            if (!tokenOk()) return otaFail(401, "unauthorized", false);
+            // A firmware can read every secret in NVS, and the setup AP is
+            // open to anyone in range.
+            if (viaAp()) {
+                return otaFail(403, "firmware update is available only from the home network, not the setup AP", false);
+            }
+            if (!hostIsBase()) return otaFail(403, "open the base by its IP address or its .local name", false);
+            // A plain HTML form on another site cannot set a header.
+            if (server.header("X-Update") != "1") return otaFail(400, "the X-Update: 1 header is required", false);
+            // The running firmware takes an upload, so it works. Confirmed
+            // before the new image owns the active otadata entry, which the
+            // confirmation would mark instead.
+            if (!confirmFirmware()) return otaFail(500, "could not confirm the running firmware");
+            Serial.printf("web update: %s\r\n", up.filename.c_str());
+            setStatus("прошивка...");
+            statusUntil = millis() + 5 * 60000;  // until the result replaces it
+            draw();
+            break;
+        }
+        case UPLOAD_FILE_WRITE:
+            otaFeed(up.buf, up.currentSize);
+            break;
+        case UPLOAD_FILE_END:
+            if (!ota.code && !ota.begun) otaFail(400, "no application image in the file");
+            if (!ota.code) ota.complete = true;
+            break;
+        case UPLOAD_FILE_ABORTED:
+            otaFail(400, "upload broke off");
+            ota = OtaUpload{};  // apiUpdate() does not run for this request
+            break;
+    }
+}
+
+void apiUpdate() {
+    webReply.code = 0;
+    if (!server.header("Content-Type").startsWith("multipart/")) {
+        otaFail(415, "send the firmware as a multipart file upload", false);
+    } else if (!ota.code && !ota.complete) {
+        otaFail(400, "no firmware file in the request", false);
+    }
+    // Checks the whole image and makes it the boot one, without stateLock.
+    if (!ota.code && !Update.end(true)) otaFail(400, Update.errorString());
+    if (ota.code) {
+        sendError(ota.code, ota.error);
+    } else {
+        Serial.printf("web update: %u bytes written\r\n", (unsigned)(ota.pos - ota.skip));
+        reply(200, "application/json", "{\"state\":\"updated, rebooting\"}");
+        Locked lk;
+        setStatus("прошивка ок");
+        draw();
+        rebootRequested = true;
+    }
+    ota = OtaUpload{};
+    flushReply();
+}
+
 void setupHttp() {
-    const char* headers[] = {"Authorization", "Content-Type"};
-    server.collectHeaders(headers, 2);
+    const char* headers[] = {"Authorization", "Content-Type", "X-Update"};
+    server.collectHeaders(headers, 3);
     server.on("/", HTTP_GET, [] {
         // On the setup AP there is nothing to send yet; go straight to setup.
         bool apOnly;
@@ -3521,6 +3763,7 @@ void setupHttp() {
     server.on("/api/import", HTTP_POST, locked(apiImport));
     server.on("/pager.uf2", HTTP_GET, servePagerFirmware);
     server.on("/api/pager/release", HTTP_POST, apiPagerRelease);
+    server.on("/api/update", HTTP_POST, apiUpdate, apiUpdateUpload);
     server.onNotFound([] {
         // Captive portal: phones probe random URLs on the AP; send them to setup.
         bool ap;
@@ -3570,10 +3813,26 @@ void handleSerial() {
 
 }  // namespace
 
+// The Arduino core would confirm a freshly updated firmware before setup();
+// returning true leaves that to confirmFirmware().
+extern "C" bool verifyRollbackLater() { return true; }
+
 void webTaskLoop(void*);
 
 void setup() {
     Serial.begin(115200);
+    // Until the loop watchdog starts at the end of setup(), a hang or a halt
+    // here has nothing to reset the base. On trial that would keep a broken
+    // firmware, so a timer restarts it and the bootloader goes back.
+    firmwareTrial = firmwareOnTrial();
+    esp_timer_handle_t bootGuard = nullptr;
+    if (firmwareTrial) {
+        Serial.println("new firmware on trial");
+        esp_timer_create_args_t guard = {};
+        guard.callback = [](void*) { esp_restart(); };
+        guard.name = "bootguard";
+        if (esp_timer_create(&guard, &bootGuard) == ESP_OK) esp_timer_start_once(bootGuard, kBootGuardUs);
+    }
     stateLock = xSemaphoreCreateRecursiveMutex();
     radioLock = xSemaphoreCreateRecursiveMutex();
     rxQueue = xQueueCreate(kRxQueue, sizeof(RxPacket));
@@ -3685,6 +3944,10 @@ void setup() {
         statusUntil = UINT32_MAX / 2 + millis();  // keep it on screen
         draw();
         while (true) delay(1000);
+    }
+    if (bootGuard) {
+        esp_timer_stop(bootGuard);
+        esp_timer_delete(bootGuard);
     }
     // A hang in loop() (a stuck bus, a radio that never answers) restarts the
     // base after the task watchdog's 5 s instead of leaving it dead.
@@ -3806,9 +4069,14 @@ void loopPass() {
     // go out in its slot rather than after a whole delivery.
     if (radioFree() && !rangeTest.waiting && !timeReply.pending) startNext();
 
+    if (uptimeMs() >= kFirmwareConfirmMs && WiFi.status() == WL_CONNECTED) confirmFirmware();
+
     if (rebootRequested && radioFree()) {  // a restart would cut a packet off
         if (pagersDirty) savePagers();
         if (messagesDirty) saveMessages();
+        // A restart asked for in the first minute keeps a new firmware that
+        // has WiFi; without WiFi it goes back to the previous one.
+        if (WiFi.status() == WL_CONNECTED) confirmFirmware();
         delay(300);  // let the web task send the HTTP response
         ESP.restart();
     }

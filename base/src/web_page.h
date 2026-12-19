@@ -274,11 +274,16 @@ meshpocket-configured.uf2. Пейджер прошьётся, покажет "Н
 <div class="box">
 <div class="note" id="fwinfo"></div>
 <a href="/pager.uf2">Скачать прошивку пейджера без настроек (meshpocket.uf2)</a>
+<label class="sec" style="padding:8px;border-radius:6px;background:#e5e7eb;text-align:center;cursor:pointer">Обновить прошивку базы<input id="ota" type="file" accept=".bin" hidden></label>
+<div id="umsg" class="err"></div>
 <div class="row"><button class="sec" id="exp" type="button">Экспорт конфигурации</button>
 <label class="sec" style="padding:8px;border-radius:6px;background:#e5e7eb;text-align:center;cursor:pointer">Импорт конфигурации<input id="imp" type="file" accept=".json,application/json" hidden></label></div>
 <label class="note"><input id="keepid" type="checkbox" checked> При импорте сохранить имя, адрес и префикс MQTT этой базы (для размножения баз).
 Сними, только если восстанавливаешь эту же базу: со снятой галочкой она возьмёт имя и статический IP из файла, и две базы с одним адресом сломают сеть.</label>
 <div id="xmsg" class="err"></div>
+<div class="note">Обновление базы: выбери base-merged.bin. После записи база перезагрузится; настройки, список пейджеров
+и журнал сохраняются. Пока новая прошивка не проработает минуту с подключённым Wi-Fi, любая перезагрузка (зависание, сбой,
+выключение питания) вернёт прежнюю. Обновлять можно только из домашней сети, открыв базу по IP или по имени .local.</div>
 <div class="note">Прошивка пейджера собрана вместе с прошивкой этой базы: шей их вместе. Экспорт содержит пароль Wi-Fi,
 ключ сети, токен API и пароль MQTT, храни файл бережно. После импорта база перезагрузится.</div>
 </div>
@@ -416,6 +421,45 @@ $("imp").onchange=async()=>{
  body.keep_identity=$("keepid").checked;
  const [r,j]=await post("/api/import",body);msg("xmsg",r,j,"Импортировано, база перезагружается.");
 };
+// Build stamp "20261219-103000" (UTC) as "19.12.2026 10:30 UTC".
+function stampText(v){const m=/^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)/.exec(v||"");return m?`${m[3]}.${m[2]}.${m[1]} ${m[4]}:${m[5]} UTC`:v}
+// Base firmware update. XMLHttpRequest, not fetch, for the upload progress.
+$("ota").onchange=async()=>{
+ const f=$("ota").files[0];$("ota").value="";if(!f)return;
+ const say=(c,t)=>{$("umsg").className=c;$("umsg").textContent=t};
+ // The same rule as the base's: from the home network, by IP or by name.local.
+ const h=location.hostname;
+ if(h==="192.168.4.1"){say("err","Через точку доступа обновлять нельзя: открой страницу из домашней сети.");return}
+ if(!/^\d+\.\d+\.\d+\.\d+$/.test(h)&&h.includes(".")&&!h.endsWith(".local")){say("err","Открой страницу по IP базы или по имени .local, тогда обновление разрешено.");return}
+ if(!confirm("Записать в базу прошивку "+f.name+"? После записи база перезагрузится."))return;
+ let before;try{before=await get("/api/status")}catch(e){say("err","База не отвечает");return}
+ if(before.error){say("err",before.error);return}
+ const x=new XMLHttpRequest();x.open("POST","/api/update");
+ for(const [k,v] of Object.entries(hdr()))x.setRequestHeader(k,v);
+ x.setRequestHeader("X-Update","1");
+ x.upload.onprogress=e=>{if(e.lengthComputable)say("note",e.loaded<e.total?`Загрузка ${Math.floor(100*e.loaded/e.total)}%`:"Проверяю прошивку...")};
+ x.onerror=()=>say("err","Связь с базой оборвалась");
+ x.onload=async()=>{
+  let j={};try{j=JSON.parse(x.responseText)}catch(e){}
+  if(x.status!==200){say("err",j.error||x.status);return}
+  say("note","Прошивка записана, база перезагружается...");
+  // The base keeps the new firmware after a minute of running with WiFi;
+  // a reset before that brings the old one back, so wait for the confirmation.
+  const t0=Date.now();let seen=false;
+  while(Date.now()-t0<180000){
+   await new Promise(r=>setTimeout(r,3000));
+   const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),2500);
+   let s;try{s=await (await fetch("/api/status",{headers:hdr(),signal:ac.signal})).json()}catch(e){continue}finally{clearTimeout(tm)}
+   if(!s.firmware_built)continue;
+   seen=true;
+   if(s.firmware_built===before.firmware_built){say("err",`База на связи, но со старой прошивкой (${stampText(s.firmware_built)}): либо файл тот же, либо новая прошивка не запустилась и база вернулась к прежней.`);loadFw();return}
+   if(s.firmware_on_trial){say("note","Новая прошивка запущена и работает на пробу: минута с подключённым Wi-Fi, и база её оставит...");continue}
+   say("ok",`Готово: база работает на прошивке от ${stampText(s.firmware_built)}.`);loadFw();return;
+  }
+  say("err",seen?"База отвечает, но новая прошивка всё ещё на пробе: смотри лог базы (serial).":"База не ответила за 3 минуты. Посмотри на её экран.");
+ };
+ const fd=new FormData();fd.append("firmware",f);x.send(fd);
+};
 // Known I2C addresses on this base.
 const i2cNames={0x3C:"экран базы (OLED)",0x68:"часы DS3231",0x57:"память EEPROM на модуле часов",0x76:"датчик BME280/BMP280",0x77:"датчик BME280/BMP280"};
 async function loadFw(){
@@ -424,7 +468,7 @@ async function loadFw(){
  $("i2cdev").textContent=(e.type&&e.type!=="none"?`Датчик: ${e.type} на шине ${e.bus}, адрес 0x${e.addr.toString(16)}`+(e.temp_c!=null?`, ${e.temp_c} °C`:""):"Датчик: не найден")+". "+
   (r.present?`Часы: DS3231 на шине ${r.bus}`+(r.lost_power?", батарейка села: время берётся по NTP или с браузера и снова записывается в часы":", время идёт"):"Часы: не найдены")+".";
  $("i2cr").innerHTML=(s.i2c||[]).map(x=>`<tr><td>${esc(x.bus)}</td><td>0x${x.addr.toString(16).padStart(2,"0")}</td><td>${i2cNames[x.addr]||"неизвестное устройство"}</td></tr>`).join("")||'<tr><td colspan="3">ничего не ответило</td></tr>';
- $("fwinfo").textContent=`Прошивка базы собрана ${s.firmware_built}. Прошивка пейджера: ${s.pager_firmware_bytes?Math.round(s.pager_firmware_bytes/1024)+" КБ":"не встроена"}.`+
+ $("fwinfo").textContent=`Прошивка базы собрана ${stampText(s.firmware_built)}. Прошивка пейджера: ${s.pager_firmware_bytes?Math.round(s.pager_firmware_bytes/1024)+" КБ":"не встроена"}.`+
   (s.mqtt_connected?" MQTT подключён.":"");
 }
 $("reboot").onclick=async()=>{if(!confirm("Перезагрузить базу?"))return;const [r,j]=await post("/api/reboot",{});msg("bmsg",r,j,"Перезагружается...")};

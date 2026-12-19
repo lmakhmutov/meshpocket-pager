@@ -17,6 +17,7 @@ Rules for anyone (person or agent) changing the code here.
 - Pagers are configured only by the base, through the settings page baked into the released UF2. There is no config drive or other settings path on the pager.
 - Deleting a pager on the base needs the typed name or ID; keep that confirmation for any new destructive action.
 - On the base, shared state (message log, pagers, `cfg`, OLED) is touched only under `stateLock`. A new HTTP route goes through `locked()` and answers with `reply()`/`sendJson()`; anything slow (a LittleFS write, a large download, a WiFi scan) runs with the lock released; the few NVS writes of a settings change stay under it. Only the `mqtt` task touches `PubSubClient`, so publish through `mqttSend()`. Every radio call takes `radioLock`; received packets arrive in `loop()` through `rxQueue`.
+- Bases are updated over the web (`POST /api/update`), which writes only the app into the other OTA slot. A change to the partition table, the bootloader or the flash layout therefore needs a USB flash of every base; say so when proposing one. A web-updated firmware runs on trial until `confirmFirmware()`; a timer restarts one that does not finish `setup()` within a minute, so the bootloader goes back to the previous firmware.
 - Frequency and TX power are user settings. The pager enforces only hardware limits (863-870 MHz, -9..22 dBm). The base checks them against the selected region in `regions.h` and keeps its own transmissions within the channel's hourly duty limit. EU868 is the default region.
 
 ## Tests
