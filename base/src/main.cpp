@@ -93,6 +93,9 @@
 #include <esp_ota_ops.h>
 #include <esp_sntp.h>
 #include <lwip/sockets.h>
+// lwIP's INADDR_NONE is 255.255.255.255 and would hide Arduino's 0.0.0.0
+// constant, which WiFi.config() takes as "use DHCP".
+#undef INADDR_NONE
 #include <sys/stat.h>
 #include <sys/time.h>
 
@@ -926,7 +929,7 @@ void startSta() {
         if (!dns.fromString(cfg.dns)) dns = gw;
         WiFi.config(ip, gw, mask, dns);
     } else {
-        WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);  // back to DHCP
+        WiFi.config(IPAddress(), IPAddress(), IPAddress());  // 0.0.0.0: back to DHCP
     }
     WiFi.setAutoReconnect(true);
     WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
@@ -3554,6 +3557,13 @@ bool firmwareOnTrial() {
            st == ESP_OTA_IMG_PENDING_VERIFY;
 }
 
+// WL_CONNECTED alone also holds when the base is associated with a useless
+// address (0.0.0.0, 255.255.255.255) and nobody can reach it.
+bool staReachable() {
+    uint32_t ip = WiFi.localIP();
+    return WiFi.status() == WL_CONNECTED && ip != 0 && ip != 0xFFFFFFFF;
+}
+
 // Keeps a web-updated firmware: after a minute of running with WiFi up,
 // before a restart the base asks for itself, and when the next upload
 // starts. Under stateLock. False while the firmware stays on trial.
@@ -4069,14 +4079,14 @@ void loopPass() {
     // go out in its slot rather than after a whole delivery.
     if (radioFree() && !rangeTest.waiting && !timeReply.pending) startNext();
 
-    if (uptimeMs() >= kFirmwareConfirmMs && WiFi.status() == WL_CONNECTED) confirmFirmware();
+    if (uptimeMs() >= kFirmwareConfirmMs && staReachable()) confirmFirmware();
 
     if (rebootRequested && radioFree()) {  // a restart would cut a packet off
         if (pagersDirty) savePagers();
         if (messagesDirty) saveMessages();
         // A restart asked for in the first minute keeps a new firmware that
         // has WiFi; without WiFi it goes back to the previous one.
-        if (WiFi.status() == WL_CONNECTED) confirmFirmware();
+        if (staReachable()) confirmFirmware();
         delay(300);  // let the web task send the HTTP response
         ESP.restart();
     }
